@@ -358,7 +358,7 @@ modules/…       your modules, in any folders</pre>
     act: 'Not used. Quit with SHIFT + BACK before you pull the stick: Track16 and the boot menu write their logs to it.' });
   add({ id: 'back', g: 'nav', s: ['r', 1800, 298, 58, 30, 14], name: 'BACK', tag: 'SWITCH VIEW', shTag: 'QUIT',
     act: 'Switch between LIBRARY and PLAYER.', sh: 'Quit Track16 back to the boot menu.' });
-  add({ id: 'home', g: 'nav', s: ['c', 1914, 313, 16], name: 'HOME', tag: 'LIBRARY', act: 'Go to the LIBRARY.', sh: 'Screenshot: the screen as it is, to track16-data/track16/screenshots/ on the stick.' });
+  add({ id: 'home', g: 'nav', s: ['c', 1914, 313, 16], name: 'HOME', tag: 'LIBRARY', shTag: 'SCREENSHOT', act: 'Go to the LIBRARY.', sh: 'Screenshot: the screen as it is, to track16-data/track16/screenshots/ on the stick.' });
   add({ id: 'sel', g: 'nav', s: ['c', 1862, 470, 72], name: 'SELECT (turn / push)', tag: 'CHOOSE · PUSH: LOAD', shTag: 'CHOOSE ×10',
     act: 'LIBRARY: turn to choose a module, push to load it (PLAY starts it). PLAYER: turn to choose the instrument for the PLAY pads, push to go back to the LIBRARY.',
     sh: 'LIBRARY: moves 10 modules per step.' });
@@ -509,8 +509,8 @@ modules/…       your modules, in any folders</pre>
     else if (c.bar) {
       rect(a[0], 972, 52, 9, 2, '#3bd16f', g);
       c.padRect = rect(a[0], a[1], a[2], a[3], a[4], '#4a8cff', g);
-      text(a[0] + 26, a[1] + 30, c.bar[0], 15, '#0c1220', g, { 'font-weight': 700 });
-      if (c.bar[1]) text(a[0] + 26, a[1] + 52, c.bar[1], 15, '#0c1220', g, { 'font-weight': 700 });
+      c.barTop = text(a[0] + 26, a[1] + 30, c.bar[0], 15, '#0c1220', g, { 'font-weight': 700 });
+      c.barBot = text(a[0] + 26, a[1] + 52, c.bar[1], 15, '#0c1220', g, { 'font-weight': 700 });
     }
     // the hit area + highlight ring
     if (k === 'c') { circ(a[0], a[1], a[2] + 9, 'transparent', g); c.hl = circ(a[0], a[1], a[2] + 7, 'none', g, { class: 'hl' }); }
@@ -584,6 +584,11 @@ modules/…       your modules, in any folders</pre>
       c.padLabel.textContent = sh ? 'PAGE' : 'ORDER';
       c.padSub.textContent = String(n);
       c.padRect.setAttribute('fill', sh ? '#cfd3d8' : n === 3 ? '#f4f6f8' : n === 6 ? '#ffc24a' : ['#e8d28a', '#a6e08a', '#9aa6f0', '#f0a0c8'][(n - 1) % 4]);
+    }
+    for (let j = 1; j <= 4; j++) {
+      const c = byId['bar' + j];
+      c.barTop.textContent = sh ? 'PADS' : c.bar[0];
+      c.barBot.textContent = sh ? String(j) : c.bar[1];
     }
     tmodeText.forEach((t, i) => t.setAttribute('fill', (state.mode === ['filter', 'mute', 'loop', 'play'][i] || (i === 3 && state.mode === 'kit') || (i === 0 && state.mode === 'outs')) ? '#c58cff' : '#e6e8eb'));
     tmodeText[0].textContent = state.mode === 'outs' ? 'OUTS' : 'FILTER';
