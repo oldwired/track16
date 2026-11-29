@@ -12,42 +12,93 @@ on:
 permissions:
   contents: read
 
+# Actions are pinned by commit (the release in the comment); to update one: gh api repos/<action>/git/ref/tags/<tag>.
 jobs:
   unit:
     name: Build for the unit (armel)
     runs-on: ubuntu-24.04
+    timeout-minutes: 90 # a cold toolchain image build alone takes 30-40 minutes
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: true
-      - uses: docker/setup-buildx-action@v3
+          persist-credentials: false
+      - name: The tag matches APP_VERSION
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          version=$(sed -n 's/^set(APP_VERSION "\(.*\)")$/\1/p' CMakeLists.txt)
+          if [ "$TAG" != "v$version" ]; then
+            echo "tag $TAG does not match APP_VERSION $version in CMakeLists.txt" >&2
+            exit 1
+          fi
+      - name: Toolchain hash (the image label scripts/build-unit.sh compares)
+        id: toolchain
+        run: . scripts/toolchain-image.sh && echo "hash=$(toolchain_hash)" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
       - name: Toolchain image (cached)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: toolchain
           tags: sp16-toolchain:gcc11-egl
+          labels: sp16.toolchain.hash=${{ steps.toolchain.outputs.hash }}
           load: true
           cache-from: type=gha,scope=toolchain
           cache-to: type=gha,mode=max,scope=toolchain
       - run: scripts/build-unit.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: track16
           path: out/track16
           retention-days: 7
 
+  host:
+    name: Host tests and the Linux desktop build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90 # builds the toolchain image too when the cache misses
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: true
+          persist-credentials: false
+      - name: Toolchain hash
+        id: toolchain
+        run: . scripts/toolchain-image.sh && echo "hash=$(toolchain_hash)" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - name: Toolchain image (cached)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: toolchain
+          tags: sp16-toolchain:gcc11-egl
+          labels: sp16.toolchain.hash=${{ steps.toolchain.outputs.hash }}
+          load: true
+          cache-from: type=gha,scope=toolchain
+      # The scripts build the preview image FROM the loaded toolchain image: that needs the docker driver's builder,
+      # which sees the local images (buildx's container builder does not).
+      - run: docker buildx use default
+      - name: Host tests that need no module files (hw_test, player_test --no-modules)
+        run: scripts/test-host.sh --no-modules
+      - name: Linux desktop build (the linux preset, x86_64)
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD":/work -w /work sp16-toolchain:preview \
+            sh -c 'cmake --preset linux && cmake --build --preset linux -j"$(nproc)"'
+
   release:
     name: Draft the release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: unit
+    needs: [unit, host]
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0 # the tags, for the commits since the last one
-      - uses: actions/download-artifact@v4
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: track16
           path: out
@@ -57,11 +108,8 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -eu
-          version=$(sed -n 's/^set(APP_VERSION "\(.*\)")$/\1/p' CMakeLists.txt)
-          if [ "$TAG" != "v$version" ]; then
-            echo "tag $TAG does not match APP_VERSION $version in CMakeLists.txt" >&2
-            exit 1
-          fi
+          version=$(sed -n 's/^set(APP_VERSION "\(.*\)")$/\1/p' CMakeLists.txt) # checked against the tag in the unit job
+          freetype=$(sed -n 's/^ARG FREETYPE=//p' toolchain/Dockerfile)
           chmod +x out/track16
           sha=$(sha256sum out/track16 | cut -d' ' -f1)
           juce=$(git ls-tree HEAD third_party/JUCE | awk '{print $3}')
@@ -89,9 +137,29 @@ jobs:
             echo
             echo "### Source"
             echo "GPL-3.0. Built by CI from tag \`$TAG\`; the complete source is this tag plus the JUCE submodule (commit \`${juce:0:8}\`, AGPLv3): \`git clone --recursive --branch $TAG https://github.com/${GITHUB_REPOSITORY}\`."
+            echo "Also linked in statically: FreeType $freetype (FreeType License), built by \`toolchain/Dockerfile\` from its release tarball (https://download.savannah.gnu.org/releases/freetype/freetype-$freetype.tar.xz, SHA-256 pinned there)."
             echo
             echo "\`track16\` SHA-256: \`$sha\`"
             echo
             echo "An independent community project, not affiliated with or endorsed by Pioneer DJ or AlphaTheta. Running unofficial software on your unit is at your own risk."
           } > notes.md
-          gh release create "$TAG" out/track16 --draft --title "Track16 $version" --notes-file notes.md --verify-tag
+          # A re-run (a failed upload, a rebuilt binary) updates its own draft: the binary, and the notes, or, once the
+          # highlights are written, only the checksum line in them. A published release is never touched. Only "release
+          # not found" means there is none yet: any other error (the API) fails the step rather than make a second draft.
+          if state=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>view.err); then
+            if [ "$state" != true ]; then
+              echo "release $TAG is already published: not changing it" >&2
+              exit 1
+            fi
+            gh release view "$TAG" --json body --jq .body > current.md
+            if ! grep -q '^_Highlights: write them here' current.md; then
+              sed "s/^\`track16\` SHA-256: .*/\`track16\` SHA-256: \`$sha\`/" current.md > notes.md
+            fi
+            gh release upload "$TAG" out/track16 --clobber
+            gh release edit "$TAG" --notes-file notes.md
+          elif grep -q 'release not found' view.err; then
+            gh release create "$TAG" out/track16 --draft --title "Track16 $version" --notes-file notes.md --verify-tag
+          else
+            cat view.err >&2
+            exit 1
+          fi

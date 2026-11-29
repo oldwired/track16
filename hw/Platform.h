@@ -75,7 +75,8 @@ struct AudioStats { std::uint64_t periods = 0, xruns = 0; unsigned sampleRate = 
                     std::uint64_t loopDrops = 0;     // filter-loop periods sent or returned short (the loop's latency may have moved)
                     std::uint64_t loopFrames = 0;    // frames the filter return has brought
                     bool loopLive = false;           // the return brings frames (else AudioIO::in[2]/[3] are null)
-                    float loopSendPeak = 0, loopReturnPeak = 0; }; // since the last stats() call, as the DAC / ADC see them
+                    float loopSendPeak = 0, loopReturnPeak = 0; // since the last stats() call, as the DAC / ADC see them
+                    unsigned bufferFrames = 0; };    // the output buffer the driver granted (the output latency)
 
 class AudioDevice
 {

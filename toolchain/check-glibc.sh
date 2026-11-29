@@ -1,15 +1,16 @@
-#!/bin/sh
+#!/bin/bash
 # sp16-check-glibc FILE...
 # Fails if an ARM binary needs a glibc symbol version newer than 2.13 (the SP-16's C library),
 # and prints the interpreter and the needed shared libraries.
-set -eu
+set -euo pipefail # a failing readelf/objdump fails the check (it must never print "ok" for a file it could not read)
 status=0
 for file in "$@"; do
   echo "== $file"
   arm-linux-gnueabi-readelf -l "$file" | sed -n 's/.*Requesting program interpreter: \(.*\)]/interpreter: \1/p'
   arm-linux-gnueabi-readelf -d "$file" | sed -n 's/.*Shared library: \[\(.*\)\]/needs: \1/p'
-  too_new=$(arm-linux-gnueabi-objdump -T "$file" 2>/dev/null \
-    | grep -o 'GLIBC_[0-9][0-9.]*' | sort -u \
+  symbols=$(arm-linux-gnueabi-objdump -T "$file")
+  too_new=$(printf '%s\n' "$symbols" \
+    | { grep -o 'GLIBC_[0-9][0-9.]*' || true; } | sort -u \
     | python3 -c '
 import sys
 for line in sys.stdin:

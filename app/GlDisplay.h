@@ -32,7 +32,10 @@ public:
     bool open(const platform::RendererEnv&, std::string_view flavour, juce::Component& ui, std::string& error);
     // Draws and presents one frame. False when the surface is lost.
     bool draw(const SceneInput&);
-    void capture(const std::string& pngPath); // the next frame, as shown, to a PNG file
+    // The next frame, as shown, to a PNG file: read back in draw(), encoded and written on a worker thread, the outcome
+    // reported to the Screen shown (Screen::screenshotDone). One at a time: asked again while the last one is still
+    // being written, it reports Screen::kShotBusy instead. The destructor waits for a write in progress.
+    void capture(const std::string& pngPath);
     std::string describe() const;
 
 private:

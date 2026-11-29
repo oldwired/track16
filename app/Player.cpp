@@ -30,12 +30,6 @@ inline void raise(std::atomic<float>& peak, float value) noexcept
         peak.store(value, std::memory_order_relaxed);
 }
 
-inline float softClip(float x) noexcept // rational tanh approximation, |out| ≤ 1
-{
-    x = std::clamp(x, -3.0f, 3.0f);
-    return x * (27.0f + x * x) / (27.0f + 9.0f * x * x);
-}
-
 inline std::uint64_t bit(int ch) noexcept { return ch >= 0 && ch < 64 ? (1ull << ch) : 0ull; }
 
 // The audio thread on the last core, away from the UI (the boot menu starts apps pinned to core 0; Main widens it).
@@ -465,6 +459,22 @@ int Player::pulsesPerRow() const noexcept
     return 24 / validRowsPerBeat(rowsPerBeat.load(std::memory_order_relaxed));
 }
 
+// The current row's length in frames from its own speed, tempo and delays (all known once its first tick ran) and the
+// tempo factor; 0 when the module gives none.
+double Player::rowLengthFrames() const noexcept
+{
+    if (song_ == nullptr)
+        return 0;
+    const double seconds = song_->dry.p->get_row_seconds();
+    const int speed = song_->dry.m->get_current_speed();
+    const int ticks = song_->dry.p->get_row_ticks();
+    const double factor = appliedTempo_ > 0 ? appliedTempo_ : 1.0;
+    return seconds > 0 && speed > 0 && ticks > 0 ? sampleRate_ * seconds * ticks / speed / factor : 0.0;
+}
+
+// The pulses spread over this row's own length (rowLengthFrames); the last row's measured length only when the module
+// gives none. A row with a pattern delay is one row of the song, so its pulses spread over all of it (the clock slows
+// for it, as the song does).
 void Player::clockRow(std::uint64_t frame) noexcept
 {
     if (! midiClock.load(std::memory_order_relaxed) || ! playingNow_ || following_)
@@ -472,14 +482,27 @@ void Player::clockRow(std::uint64_t frame) noexcept
     flushPulses(frame);
     pulsesPerRow_ = pulsesPerRow();
     midiByte(frame, 0xF8);
-    const double rowLen = rowFrames_ > 0 ? rowFrames_ : sampleRate_ * rowSeconds_.load(std::memory_order_relaxed);
+    double rowLen = rowLengthFrames();
+    pulseRowLen_ = rowLen;
+    if (! (rowLen > 0))
+        rowLen = rowFrames_ > 0 ? rowFrames_ : sampleRate_ * rowSeconds_.load(std::memory_order_relaxed);
     pulseStep_ = rowLen / pulsesPerRow_;
     nextPulse_ = static_cast<double>(frame) + pulseStep_;
     pulsesLeft_ = pulsesPerRow_ - 1;
 }
 
-void Player::clockChunk(std::uint64_t, std::uint64_t to) noexcept
+// The row's pulses due in this chunk. When the row's length changed after its start (a tempo set on the second tick,
+// as ProTracker does, a tempo slide, the TEMPO knob), the pulses still to come move with what is left of it.
+void Player::clockChunk(std::uint64_t from, std::uint64_t to) noexcept
 {
+    if (pulsesLeft_ > 0 && pulseRowLen_ > 0)
+        if (const double len = rowLengthFrames(); len > 0 && std::fabs(len - pulseRowLen_) > 0.5)
+        {
+            const double ratio = len / pulseRowLen_, now = static_cast<double>(from);
+            nextPulse_ = nextPulse_ > now ? now + (nextPulse_ - now) * ratio : nextPulse_;
+            pulseStep_ *= ratio;
+            pulseRowLen_ = len;
+        }
     while (pulsesLeft_ > 0 && nextPulse_ < static_cast<double>(to))
     {
         midiByte(static_cast<std::uint64_t>(nextPulse_), 0xF8);
@@ -1210,17 +1233,40 @@ void Player::applyMasks() noexcept
     if (song_ == nullptr)
         return;
     const std::uint64_t solo = soloMask.load(std::memory_order_relaxed);
-    const std::uint64_t muted = muteMask.load(std::memory_order_relaxed) | (solo != 0 ? ~solo : 0);
+    const std::uint64_t wantMuted = muteMask.load(std::memory_order_relaxed) | (solo != 0 ? ~solo : 0); // what MAIN must not play
     const int n = std::min(data_->channels, kMaxChannels);
     const int nOut = static_cast<int>(song_->outs.size());
     unsigned channelJacks = 0;
     for (int j = 0; j < outs::kJacks; ++j)
         if (src_[static_cast<std::size_t>(j)] == outs::Source::Channels)
             channelJacks |= 1u << j;
-    unsigned used = 0;
+    const auto playable = [&](std::uint8_t d) { return d != outs::kMain && d < outs::kDests && (outs::jackMask(d) & ~channelJacks) == 0; };
+    // Each channel's destination now: the layout's, or muteTo for a muted channel (only there, without +MAIN). A channel
+    // that already plays only on muteTo keeps a real mute.
+    const std::uint8_t cueTo = muteTo.load(std::memory_order_relaxed);
+    const bool cueOk = playable(cueTo);
+    std::array<std::uint8_t, kMaxChannels> dest {};
+    std::uint64_t also = alsoMain_, cue = 0;
     for (int c = 0; c < n; ++c)
-        if (const auto d = chDest_[static_cast<std::size_t>(c)]; d != outs::kMain && d < outs::kDests && (outs::jackMask(d) & ~channelJacks) == 0)
+    {
+        const std::uint64_t b = bit(c);
+        auto d = chDest_[static_cast<std::size_t>(c)];
+        if (cueOk && (wantMuted & b) && ! (d == cueTo && ! (alsoMain_ & b)))
+        {
+            d = cueTo;
+            cue |= b;
+            also &= ~b;
+        }
+        dest[static_cast<std::size_t>(c)] = d;
+    }
+    unsigned used = 0, usedLayout = 0; // destinations in use now, and by the layout alone (what the screen reports)
+    for (int c = 0; c < n; ++c)
+    {
+        if (const auto d = dest[static_cast<std::size_t>(c)]; playable(d))
             used |= 1u << d;
+        if (const auto d = chDest_[static_cast<std::size_t>(c)]; playable(d))
+            usedLayout |= 1u << d;
+    }
     unsigned served = 0;
     for (int k = 0; k < nOut; ++k)
     {
@@ -1240,6 +1286,8 @@ void Player::applyMasks() noexcept
                     served |= 1u << d;
                     break;
                 }
+    // No instance for muteTo (a full pool, out_stems=0): its channels are muted for real.
+    const std::uint64_t muted = (cue != 0 && ! ((served >> cueTo) & 1u)) ? wantMuted : wantMuted & ~cue;
     std::array<std::uint64_t, outs::kMaxStems> stemMask {};
     std::uint64_t outMask = 0;
     int stemsUsed = 0;
@@ -1248,7 +1296,7 @@ void Player::applyMasks() noexcept
     for (int c = 0; c < n; ++c)
     {
         vuStem_[static_cast<std::size_t>(c)] = -1;
-        const auto d = chDest_[static_cast<std::size_t>(c)];
+        const auto d = dest[static_cast<std::size_t>(c)];
         if (d == outs::kMain || d >= outs::kDests || ! ((served >> d) & 1u))
             continue;
         for (int k = 0; k < nOut; ++k)
@@ -1256,16 +1304,16 @@ void Player::applyMasks() noexcept
             {
                 stemMask[static_cast<std::size_t>(k)] |= bit(c);
                 outMask |= bit(c);
-                if (! ((alsoMain_ >> c) & 1u))
+                if (! ((also >> c) & 1u))
                     vuStem_[static_cast<std::size_t>(c)] = static_cast<std::int8_t>(k);
             }
     }
-    outsUnserved_.store(static_cast<std::uint16_t>(used & ~served), std::memory_order_relaxed);
+    outsUnserved_.store(static_cast<std::uint16_t>(usedLayout & ~served), std::memory_order_relaxed);
     outStemsUsed_.store(stemsUsed, std::memory_order_relaxed);
     outStemsTotal_.store(nOut, std::memory_order_relaxed);
 
     const std::uint64_t all = data_->channels >= 64 ? ~0ull : (1ull << std::max(0, data_->channels)) - 1;
-    const std::uint64_t onMain = all & (~outMask | alsoMain_);
+    const std::uint64_t onMain = all & (~outMask | also);
     mainMask_ = onMain;
     const bool split = song_->wet && stems_.load(std::memory_order_relaxed);
     const std::uint64_t picked = filterHeld_ | filterLatchBits_;
@@ -1292,10 +1340,10 @@ void Player::applyMasks() noexcept
     for (int k = 0; k < nOut; ++k)
         appliedOut_[static_cast<std::size_t>(k)] = ~stemMask[static_cast<std::size_t>(k)];
     masksForce_ = false;
-    // MIDI follows the mute: a channel muted now ends its note.
+    // MIDI follows the mute (also one that plays on muteTo): a channel muted now ends its note.
     if (midiFollowMute.load(std::memory_order_relaxed))
         for (int c = 0; c < std::min(16, n); ++c)
-            if ((muted & bit(c)) && midiNoteOn_[static_cast<std::size_t>(c)] >= 0)
+            if ((wantMuted & bit(c)) && midiNoteOn_[static_cast<std::size_t>(c)] >= 0)
             {
                 const std::uint8_t off[3] = {static_cast<std::uint8_t>(0x80 | c), static_cast<std::uint8_t>(midiNoteOn_[static_cast<std::size_t>(c)]), 0};
                 midiSend(frame_, off, 3);
@@ -1444,8 +1492,10 @@ void Player::process(const platform::AudioIO& io) noexcept
     const bool measuringNow = loop && measurePhase_ < 2;
     const bool holdEvents = measuringNow && ! measureLive_;
 
-    if (const auto m = muteMask.load(std::memory_order_relaxed), s = soloMask.load(std::memory_order_relaxed); m != seenMute_ || s != seenSolo_)
+    if (const auto m = muteMask.load(std::memory_order_relaxed), s = soloMask.load(std::memory_order_relaxed);
+        m != seenMute_ || s != seenSolo_ || muteTo.load(std::memory_order_relaxed) != seenMuteTo_)
     {
+        seenMuteTo_ = muteTo.load(std::memory_order_relaxed);
         seenMute_ = m;
         seenSolo_ = s;
         masksDirty_ = true;
@@ -1616,8 +1666,14 @@ void Player::process(const platform::AudioIO& io) noexcept
                 song_->wet.m->read(rate, static_cast<std::size_t>(n), wl, wr);
             for (int k = 0; k < nOut; ++k) // every instance reads, used or not: they stay in lockstep
                 song_->outs[static_cast<std::size_t>(k)].m->read(rate, static_cast<std::size_t>(n), ol[k], orr[k]);
+            // A row start: libopenmpt's count of rows started moved (so a row that follows itself, as in a one-row
+            // loop, starts again; a row with a pattern delay counts once). After a seek the first read starts the row
+            // seekNow already set up: only its next row is new then.
             const int o = song_->dry.m->get_current_order(), r = song_->dry.m->get_current_row();
-            if (o != order_ || r != row_)
+            const std::uint64_t started = song_->dry.p->get_rows_started();
+            const bool newRow = started != rowsStarted_;
+            rowsStarted_ = started;
+            if (o != order_ || r != row_ || (newRow && naturalValid_))
                 onRow(o, r, frame_ + static_cast<std::uint64_t>(n));
             else if (! naturalValid_) // the first read after a seek started the row: now its next row is known
             {
@@ -1757,8 +1813,8 @@ void Player::process(const platform::AudioIO& io) noexcept
             }
             volumeNow_ += (stripVolume_ - volumeNow_) * volumeSmooth;
             // The soft clip at the DAC's full scale (1 / outputGain_ in engine units: 2 = +6 dB of headroom).
-            outL = softClip(outL * gain * volumeNow_ * outputGain_) * ceiling;
-            outR = softClip(outR * gain * volumeNow_ * outputGain_) * ceiling;
+            outL = Player::softClip(outL * gain * volumeNow_ * outputGain_) * ceiling;
+            outR = Player::softClip(outR * gain * volumeNow_ * outputGain_) * ceiling;
             peakL = std::max(peakL, std::fabs(outL));
             peakR = std::max(peakR, std::fabs(outR));
             if (ml != nullptr)
@@ -1806,7 +1862,7 @@ void Player::process(const platform::AudioIO& io) noexcept
                 }
                 for (int j = 0; j < outs::kJacks; ++j)
                 {
-                    const float v = softClip(jk[j] * jackGain * volumeNow_ * outputGain_) * ceiling;
+                    const float v = Player::softClip(jk[j] * jackGain * volumeNow_ * outputGain_) * ceiling;
                     jackPeak[static_cast<std::size_t>(j)] = std::max(jackPeak[static_cast<std::size_t>(j)], std::fabs(v));
                     if (jackOut[j] != nullptr)
                         jackOut[j][done + i] = v;

@@ -1,8 +1,8 @@
 // Host test of the player engine: every module in the given folder through app::Player, with a simulated analog
 // filter loop (the send comes back on inputs 2/3 after kLoopDelay frames) and a recording MIDI scheduler.
 // Checks playback, the loop latency measurement (and a re-measurement), quantized jumps, the stutter loop and its
-// return in time, the filter routes, stale pad releases, mutes, the Kit pads, stop, and the MIDI clock and notes.
-// Exit code 1 when a check fails.
+// return in time (also of one row), the filter routes, stale pad releases, mutes, the Kit pads, stop, the MIDI clock
+// and notes, and the soft clip. Exit code 1 when a check fails (or no modules were found without --no-modules).
 #include "app/Library.h"
 #include "app/Player.h"
 #include "app/Song.h"
@@ -78,7 +78,10 @@ struct Rig
     std::array<double, 12> portEnergy {}; // every output buffer
     double diff34 = 0;                   // the largest |MAIN − OUT 3-4| sample difference (compare34)
     bool compare34 = false;
-    long periods = 0, rowsSeen = 0;
+    long periods = 0, rowsSeen = 0; // rowsSeen: position changes while playing (a row that repeats itself is not one)
+    long rowStarts = 0;             // row starts while playing (rowStartNs changes: also a row that repeats itself)
+    std::uint64_t lastRowStart = 0;
+    double minRowSeconds = 1e9;     // the shortest row seen while playing (the last row's measured length)
     int lastOrder = -1, lastRow = -1;
     bool finite = true;
 
@@ -122,6 +125,13 @@ struct Rig
                 lastOrder = p.order;
                 lastRow = p.row;
             }
+            if (const std::uint64_t s = player.rowStartNs(); s != lastRowStart) // a period (2.9 ms) is shorter than any row
+            {
+                rowStarts += player.playing() ? 1 : 0;
+                lastRowStart = s;
+            }
+            if (player.playing() && player.rowSeconds() > 0)
+                minRowSeconds = std::min(minRowSeconds, player.rowSeconds());
             for (int i = 0; i < kPeriod; ++i)
             {
                 const float l = out[0][static_cast<std::size_t>(i)], r = out[1][static_cast<std::size_t>(i)];
@@ -205,7 +215,8 @@ void testModule(const LibraryEntry& e)
     rig.player.play();
 
     // Playback: 8 s.
-    rig.rowsSeen = 0;
+    rig.rowStarts = 0;
+    rig.minRowSeconds = 1e9;
     const double level = rig.rms(8.0);
     const auto pos = rig.player.position();
     CHECK(rig.player.playing(), "playing");
@@ -214,9 +225,25 @@ void testModule(const LibraryEntry& e)
     CHECK(pos.order > 0 || pos.row > 0, "position did not move");
     const int clocks = rig.midi.count(0xF8);
     CHECK(rig.midi.count(0xFA) == 1, "one MIDI start, got %d", rig.midi.count(0xFA));
-    CHECK(std::abs(clocks - 6 * rig.rowsSeen) <= 12, "clock pulses %d for %ld rows", clocks, rig.rowsSeen);
-    std::printf("  play: order %d row %d, rms %.3f, speed %d, bpm %.1f, row %.0f ms, clocks %d\n", pos.order, pos.row, level,
-                rig.player.speed(), static_cast<double>(rig.player.bpm()), rig.player.rowSeconds() * 1000, clocks);
+    CHECK(std::abs(clocks - 6 * rig.rowStarts) <= 12, "clock pulses %d for %ld rows", clocks, rig.rowStarts);
+    // The pulses of a row spread over that row's own length (its speed, tempo and delays): no catch-up bursts at a
+    // speed or tempo change (those come at one frame). A row's pulses are L/6 apart, but row starts are only seen at the
+    // engine's 32-frame chunks, so the gap into the next row's first pulse is L/6 ± 31 frames (a row at 255 BPM speed 1
+    // is 9.8 ms: 1.6 ± 0.7 ms). Too close: under half the pulse spacing of the shortest row (and under 1 ms).
+    const double minGapNs = std::min(1e6, 1e9 * rig.minRowSeconds / 12);
+    int bursts = 0;
+    {
+        std::uint64_t last = 0;
+        for (const auto& m : rig.midi.messages)
+            if (m.b[0] == 0xF8)
+            {
+                bursts += last != 0 && static_cast<double>(m.ns - last) < minGapNs ? 1 : 0;
+                last = m.ns;
+            }
+    }
+    CHECK(bursts == 0, "%d clock pulses less than %.2f ms after the one before", bursts, minGapNs / 1e6);
+    std::printf("  play: order %d row %d, rms %.3f, speed %d, bpm %.1f, row %.0f ms, clocks %d, bursts %d\n", pos.order, pos.row, level,
+                rig.player.speed(), static_cast<double>(rig.player.bpm()), rig.player.rowSeconds() * 1000, clocks, bursts);
 
     // A jump at the end of the pattern.
     int target = -1; // a valid order in the middle (the last ones are often silent end patterns)
@@ -277,7 +304,7 @@ void testModule(const LibraryEntry& e)
                 rig.rowsSeen - rows0);
 
     // A jump on the next row: no extra clock pulses (the follower stays on the row grid).
-    rig.rowsSeen = 0;
+    rig.rowStarts = 0;
     const int clocks0 = rig.midi.count(0xF8);
     if (target >= 0)
     {
@@ -286,7 +313,7 @@ void testModule(const LibraryEntry& e)
         CHECK(rig.player.position().order == target || rig.player.position().order == target + 1 || rig.player.position().row > 0,
               "jump now: at %d/%d", rig.player.position().order, rig.player.position().row);
         const int pulses = rig.midi.count(0xF8) - clocks0;
-        CHECK(std::abs(pulses - 6 * rig.rowsSeen) <= 6, "clock pulses %d for %ld rows around a jump", pulses, rig.rowsSeen);
+        CHECK(std::abs(pulses - 6 * rig.rowStarts) <= 6, "clock pulses %d for %ld rows around a jump", pulses, rig.rowStarts);
     }
 
     // The filter routes, from the start of the song (some end in silence).
@@ -401,7 +428,8 @@ void testModule(const LibraryEntry& e)
         std::printf("  strip: repeat, hold and volume ok\n");
     }
 
-    // Mutes: everything muted is (nearly) silent.
+    // Mutes: everything muted is (nearly) silent; with mute_to on but no out instance (loaded with none), a real mute.
+    rig.player.muteTo = outs::pair(0);
     rig.player.muteMask = ~0ull;
     rig.run(0.3);
     const double muted = rig.rms(1.0);
@@ -476,6 +504,82 @@ void testModule(const LibraryEntry& e)
 // The single outs: a channel on OUT 3-4 leaves MAIN; with +MAIN both carry the same signal (also through a stutter
 // loop: the instances move in lockstep); a mono jack; a full pool; the clean mix and the click; the output
 // test tone; a channel only on a single out does not start the filter route.
+// mute_to: muted channels leave MAIN and play on OUT 3-4; off, a jack with a utility signal, or a channel that already
+// plays only there: a real mute.
+void testMuteTo(const LibraryEntry& e)
+{
+    std::printf("== mute to OUT 3-4: %s\n", e.name.c_str());
+    std::string error;
+    auto song = loadSong(e.path, true, 2, kRate, 100, 4, error);
+    CHECK(song != nullptr, "load: %s", error.c_str());
+    if (! song)
+        return;
+    const auto data = song->data;
+    Rig rig(true, true);
+    rig.run(0.5);
+    rig.player.load(std::move(song));
+    rig.player.play();
+    auto jackRms = [&](int j) { return std::sqrt(rig.jackEnergy[static_cast<std::size_t>(j)] / (kRate * 1.0)); };
+    auto measure = [&](double& mainRms) {
+        rig.player.jump(0, Quantize::Now);
+        rig.run(0.2);
+        rig.jackEnergy.fill(0);
+        mainRms = rig.rms(1.0);
+    };
+    double full = 0, main = 0;
+    measure(full);
+    if (full < 1e-3)
+    {
+        std::printf("  skipped: the start of the song is silent\n");
+        return;
+    }
+    // Everything muted, to OUT 3-4: MAIN silent, the mix on OUT 3-4, the other jacks silent.
+    rig.player.muteTo = outs::pair(0);
+    rig.player.muteMask = ~0ull;
+    measure(main);
+    const double j34 = std::sqrt(jackRms(0) * jackRms(0) + jackRms(1) * jackRms(1)), rest = jackRms(2) + jackRms(3) + jackRms(4) + jackRms(5);
+    CHECK(main < full * 0.05 + 1e-4, "muted, still on MAIN: rms %.4f (unmuted %.4f)", main, full);
+    CHECK(j34 > full * 0.5, "muted, OUT 3-4 rms %.4f (MAIN had %.4f)", j34, full);
+    CHECK(rest < 1e-6, "muted, other jacks carry sound (%.6f)", rest);
+    CHECK(rig.player.outStemsUsed() == 1 && rig.player.outsUnserved() == 0, "muted: stems used %d, unserved %x",
+          rig.player.outStemsUsed(), rig.player.outsUnserved());
+    std::printf("  all muted: MAIN %.4f, OUT 3-4 %.4f (unmuted MAIN %.4f)\n", main, j34, full);
+
+    // mute_to=off: a real mute.
+    rig.player.muteTo = outs::kMain;
+    measure(main);
+    CHECK(main < full * 0.05 + 1e-4 && jackRms(0) + jackRms(1) < 1e-4, "mute_to off: MAIN %.4f, OUT 3-4 %.4f", main,
+          jackRms(0) + jackRms(1));
+    CHECK(rig.player.outStemsUsed() == 0, "mute_to off: stems used %d", rig.player.outStemsUsed());
+
+    // OUT 3 carries the clean mix: no channels can go there, so a real mute (the clean mix is silent: all muted).
+    rig.player.muteTo = outs::pair(0);
+    outs::Layout util;
+    util.source[0] = outs::Source::Clean;
+    rig.player.setOuts(util);
+    measure(main);
+    CHECK(main < full * 0.05 + 1e-4 && jackRms(0) + jackRms(1) < 1e-4, "OUT 3 clean: MAIN %.4f, OUT 3-4 %.4f", main,
+          jackRms(0) + jackRms(1));
+
+    // Every channel on OUT 3-4 by the layout, all muted: they already play only there, so they stop.
+    outs::Layout all34;
+    for (int c = 0; c < std::min(data->channels, kMaxChannels); ++c)
+        all34.dest[static_cast<std::size_t>(c)] = outs::pair(0);
+    rig.player.setOuts(all34);
+    measure(main);
+    CHECK(main < full * 0.05 + 1e-4 && jackRms(0) + jackRms(1) < full * 0.05 + 1e-4, "on OUT 3-4 and muted: MAIN %.4f, OUT 3-4 %.4f",
+          main, jackRms(0) + jackRms(1));
+
+    // Unmuted again: back on MAIN, the pool free. (Not the same level as at first: the real mutes above stood the
+    // channels still, so the song's state differs.)
+    rig.player.setOuts(outs::Layout {});
+    rig.player.muteMask = 0;
+    measure(main);
+    CHECK(main > full * 0.3 && jackRms(0) + jackRms(1) < 1e-6 && rig.player.outStemsUsed() == 0,
+          "unmuted: MAIN %.4f (want %.4f), OUT 3-4 %.6f, stems %d", main, full, jackRms(0) + jackRms(1), rig.player.outStemsUsed());
+    CHECK(rig.finite, "non-finite samples");
+}
+
 void testOuts(const LibraryEntry& e)
 {
     std::printf("== single outs: %s\n", e.name.c_str());
@@ -833,6 +937,105 @@ void testMidiNotes(const LibraryEntry& e)
     CHECK(rig.finite, "non-finite");
 }
 
+// A one-row stutter loop (LOOP pad 1): the row starts again and again, so the MIDI clock keeps its 6 pulses per row
+// and the song position counts on; released, the song goes on where it would be. Rows are counted by their start
+// times (rowStartNs), as the position does not change.
+void testOneRowLoop(const LibraryEntry& e)
+{
+    std::printf("== one-row loop: %s\n", e.name.c_str());
+    Rig rig(false);
+    rig.run(0.05);
+    std::string error;
+    auto song = loadSong(e.path, false, 0, kRate, 100, 4, error);
+    CHECK(song != nullptr, "load: %s", error.c_str());
+    if (! song)
+        return;
+    const auto data = song->data;
+    rig.player.load(std::move(song));
+    rig.player.play();
+    rig.run(3.0);
+    rig.player.padMode = static_cast<int>(PadMode::Loop);
+    rig.run(0.01);
+    const auto start = rig.player.position();
+    std::uint64_t lastStart = rig.player.rowStartNs();
+    long rows = 0;
+    auto step = [&] { // one period; counts the rows that started in it
+        rig.run(1.0 * kPeriod / kRate);
+        if (const std::uint64_t s = rig.player.rowStartNs(); s != lastStart)
+        {
+            ++rows;
+            lastStart = s;
+        }
+    };
+    const int clocks0 = rig.midi.count(0xF8);
+    rig.pad(0);
+    // Hold for 40 rows' time (of the loop's row, measured after its first repeat).
+    long held = 0; // periods
+    for (; held < 200 && rows < 2; ++held)
+        step();
+    const double rowSeconds = rig.player.rowSeconds();
+    const long rows1 = rows;
+    const long periods = static_cast<long>((40 - rows1) * rowSeconds * kRate / kPeriod);
+    for (long k = 0; k < periods; ++k, ++held)
+        step();
+    const double heldRows = static_cast<double>(periods) * kPeriod / kRate / rowSeconds; // rows' time after the first two
+    const double heldTime = static_cast<double>(held) * kPeriod / kRate / rowSeconds;    // rows' time since the press
+    const int during = rig.midi.count(0xF8) - clocks0;
+    CHECK(rig.player.loopActive() && rig.player.position().order == start.order && rig.player.position().row == start.row,
+          "loop left its row: at %d/%d, started at %d/%d", rig.player.position().order, rig.player.position().row, start.order, start.row);
+    CHECK(rows >= 36 && std::fabs(static_cast<double>(rows - rows1) - heldRows) <= 2.0, "%ld row starts while held (want about 40)", rows);
+    CHECK(std::fabs(during - 6 * heldTime) <= 0.05 * 6 * heldTime + 6, "clock pulses %d in %.1f rows' time (want about 6 per row)", during,
+          heldTime);
+    CHECK(std::abs(during - 6 * rows) <= 7, "clock pulses %d for %ld row starts", during, rows);
+    rig.release(0);
+    for (int k = 0; k < 2000 && rig.player.position().order == start.order && rig.player.position().row == start.row; ++k, ++held)
+        step();
+    const auto after = rig.player.position();
+    int wantOrder = start.order, wantRow = start.row;
+    advance(*data, wantOrder, wantRow, rows);
+    const double totalRows = static_cast<double>(held) * kPeriod / kRate / rowSeconds; // the song's rows in that time
+    CHECK(! rig.player.loopActive(), "loop still active");
+    CHECK(std::fabs(static_cast<double>(rows) - totalRows) <= 1.5, "%ld rows counted to the return in %.1f rows' time", rows, totalRows);
+    CHECK(after.order == wantOrder && after.row == wantRow, "released to order %d row %d, the song would be at %d/%d", after.order,
+          after.row, wantOrder, wantRow);
+    std::printf("  row %d/%d %.0f ms: %ld rows, %d clocks, released to %d/%d\n", start.order, start.row, rowSeconds * 1000, rows, during,
+                after.order, after.row);
+}
+
+// The soft clip: exactly linear up to the knee, odd, monotonic, bounded by 1, no kink at the knee, flat at the ceiling.
+void testSoftClip()
+{
+    std::printf("== soft clip\n");
+    const float k = Player::kClipKnee;
+    bool linear = true, bounded = true, monotonic = true, odd = true;
+    float prev = Player::softClip(-1e6f);
+    for (int i = -40000; i <= 40000; ++i)
+    {
+        const float x = static_cast<float>(i) * 1e-4f;
+        const float y = Player::softClip(x);
+        if (std::fabs(x) <= k && y != x)
+            linear = false;
+        if (! (std::fabs(y) <= 1.0f))
+            bounded = false;
+        if (y < prev)
+            monotonic = false;
+        if (Player::softClip(-x) != -y)
+            odd = false;
+        prev = y;
+    }
+    for (const float x : {1e6f, -1e6f, 1e30f, -1e30f})
+        bounded = bounded && std::fabs(Player::softClip(x)) <= 1.0f;
+    CHECK(linear, "not linear below the knee %.2f", static_cast<double>(k));
+    CHECK(bounded && monotonic && odd, "bounded %d monotonic %d odd %d", bounded, monotonic, odd);
+    const float h = 1e-3f;
+    const float slopeAbove = (Player::softClip(k + h) - Player::softClip(k)) / h;
+    const float slopeTop = (Player::softClip(2.0f - k) - Player::softClip(2.0f - k - h)) / h;
+    CHECK(slopeAbove > 0.99f && slopeTop < 0.01f, "slope just above the knee %.4f, at the ceiling %.4f", static_cast<double>(slopeAbove),
+          static_cast<double>(slopeTop));
+    CHECK(Player::softClip(2.0f - k) == 1.0f && Player::softClip(0.5f) == 0.5f, "ceiling %.6f, a full-scale module at main_gain 0.5: %.6f",
+          static_cast<double>(Player::softClip(2.0f - k)), static_cast<double>(Player::softClip(0.5f)));
+}
+
 void testNoLoop(const LibraryEntry& e)
 {
     std::printf("== no filter loop: %s\n", e.name.c_str());
@@ -852,22 +1055,47 @@ void testNoLoop(const LibraryEntry& e)
 }
 } // namespace
 
+// player_test [folder] [--no-modules]: the module-free tests always run; with no modules in the folder (default
+// "modules") that is a failure unless --no-modules says none are expected.
 int main(int argc, char** argv)
 {
-    Library library;
-    library.scan({argc > 1 ? argv[1] : "modules"});
-    std::printf("%d modules\n", static_cast<int>(library.entries().size()));
-    if (library.entries().empty())
-        return 1;
-    for (const auto& e : library.entries())
-        testModule(e);
-    testNoLoop(library.entries().front());
+    std::string folder = "modules";
+    bool noModulesOk = false;
+    for (int i = 1; i < argc; ++i)
+        if (std::string(argv[i]) == "--no-modules")
+            noModulesOk = true;
+        else
+            folder = argv[i];
     testLayoutText();
-    for (const auto& e : library.entries())
-        testOuts(e);
-    for (const auto& e : library.entries())
-        testSync(e);
-    testMidiNotes(library.entries().front());
+    testSoftClip();
+    Library library;
+    library.scan({folder});
+    std::printf("%d modules in %s\n", static_cast<int>(library.entries().size()), folder.c_str());
+    if (library.entries().empty())
+    {
+        if (noModulesOk)
+            std::printf("no modules: the module tests were skipped (--no-modules)\n");
+        else
+        {
+            std::printf("no modules in %s: the module tests cannot run (pass --no-modules to run only the others)\n", folder.c_str());
+            ++failures;
+        }
+    }
+    else
+    {
+        for (const auto& e : library.entries())
+            testModule(e);
+        testNoLoop(library.entries().front());
+        for (const auto& e : library.entries())
+            testOneRowLoop(e);
+        for (const auto& e : library.entries())
+            testOuts(e);
+        for (const auto& e : library.entries())
+            testMuteTo(e);
+        for (const auto& e : library.entries())
+            testSync(e);
+        testMidiNotes(library.entries().front());
+    }
     std::printf(failures == 0 ? "ALL PASSED\n" : "%d FAILED\n", failures);
     return failures == 0 ? 0 : 1;
 }

@@ -735,6 +735,7 @@ bool CSoundFile::ProcessRow()
 			m_PlayState.m_nTickCount = m_PlayState.m_nMusicSpeed;
 			continue;
 		}
+		m_track16RowsStarted++;	// Track16 (not upstream): see Sndfile.h
 		break;
 	}
 	// Should we process tick0 effects?

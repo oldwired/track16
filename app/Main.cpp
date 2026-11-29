@@ -27,6 +27,8 @@
 //   out_stems=<0…6>             libopenmpt instances for the single outs OUT 3–8 (default 4; each costs CPU and memory)
 //   outs=<layout>               the single outs' layout for modules without their own (app/Outs.h), e.g.
 //                               "src=ch,ch,ch,ch,clean,click 1=3-4 2=3-4"
+//   mute_to=3-4|5-6|7-8|3…8|off where muted channels play instead of MAIN (default 3-4; off: a mute silences them)
+//   mlock=0|1|2                 lock the memory mapped at start (1, default), also all later memory (2), or nothing (0)
 // and passes the rest to the platform (audio_period, audio_periods, filter_loop, …: hw/imx6/Imx6Platform.cpp).
 #include "app/GlDisplay.h"
 #include "app/Log.h"
@@ -42,14 +44,19 @@
 
 #include <sched.h>
 #include <signal.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cmath>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
+#include <string>
 
 extern char** environ;
 
@@ -73,7 +80,8 @@ platform::Settings loadSettings(const std::string& file)
                           {"midi_out", "all"}, {"midi_clock", "1"}, {"midi_notes", "0"}, {"midi_offset_ms", "0"},
                           {"midi_sync", "1"}, {"midi_sync_offset_ms", "0"}, {"midi_in_notes", "channels"}, {"midi_kit_channel", "10"},
                           {"midi_control_channel", "16"}, {"midi_bend_range", "2"},
-                          {"autoplay", "0"}, {"modules", ""}, {"filter_latency", "0"}, {"filter_send_gain", "0.5"}, {"main_gain", "0.5"}};
+                          {"autoplay", "0"}, {"modules", ""}, {"filter_latency", "0"}, {"filter_send_gain", "0.5"}, {"main_gain", "0.5"},
+                          {"mute_to", "3-4"}};
     std::ifstream in(file);
     for (std::string line; std::getline(in, line);)
         if (const auto eq = line.find('='); eq != std::string::npos && trim(line).rfind('#', 0) != 0)
@@ -121,6 +129,32 @@ void useAllCores()
     logLine("CPU %ld cores, affinity %s", cpus, ok ? "all" : "unchanged");
 }
 
+// The binary is demand-paged from the USB stick: a code path the audio thread has not run yet would page-fault on USB
+// I/O (tens of ms) in the middle of a period. mlock=1 (the default) locks what is mapped now, which is all of the
+// executable (libopenmpt and libstdc++ are linked in statically) and the shared libraries it was started with
+// (libasound, libc, …); the 7–8 MB of code are read from the stick once, here. Not MCL_FUTURE by default: the unit has
+// no swap, so later heap (the libopenmpt instances, several per module) is resident anyway, but MCL_FUTURE would also
+// fault in every thread's whole stack reservation (8 MB each) and the GPU driver's mappings at once, and under a finite
+// RLIMIT_MEMLOCK (not root) it turns a later allocation that crosses the limit into a failed malloc. mlock=2 adds it.
+// Never fatal: a refusal (no CAP_IPC_LOCK, RLIMIT_MEMLOCK too small) is logged and the app runs unlocked.
+void lockMemory(const platform::Settings& settings)
+{
+    const int mode = number(settings, "mlock", 1);
+    if (mode <= 0)
+    {
+        logLine("MLOCK off");
+        return;
+    }
+    const int flags = mode >= 2 ? MCL_CURRENT | MCL_FUTURE : MCL_CURRENT;
+    rlimit limit {};
+    getrlimit(RLIMIT_MEMLOCK, &limit);
+    const auto mb = [](rlim_t v) { return v == RLIM_INFINITY ? std::string("unlimited") : std::to_string(v >> 20) + " MB"; };
+    if (mlockall(flags) == 0)
+        logLine("MLOCK ok (%s), RLIMIT_MEMLOCK %s", mode >= 2 ? "current + future" : "current", mb(limit.rlim_cur).c_str());
+    else
+        logLine("MLOCK failed: %s (RLIMIT_MEMLOCK %s); running unlocked", std::strerror(errno), mb(limit.rlim_cur).c_str());
+}
+
 int run()
 {
     installCrashLog();
@@ -139,6 +173,7 @@ int run()
     logLine("PLATFORM %s", machine->describe().c_str());
     logLine("SETTINGS file=%s", machine->paths().settingsFile.c_str());
     useAllCores();
+    lockMemory(settings);
 
     // 2. JUCE and the parts.
     juce::ScopedJuceInitialiser_GUI juce; // this thread is JUCE's message thread
@@ -160,6 +195,7 @@ int run()
     player.midiKitChannel = std::clamp(number(settings, "midi_kit_channel", 10), 0, 16);
     player.midiControlChannel = std::clamp(number(settings, "midi_control_channel", 16), 0, 16);
     player.midiBendRange = static_cast<float>(std::clamp(number(settings, "midi_bend_range", 2), 0, 24));
+    player.muteTo = outs::parseDest(settings["mute_to"]); // anything but a jack or pair ("off"): a real mute
 
     // Before the audio starts (the audio thread reads them from its first period).
     Midi midi(player, settings["midi_out"]);
@@ -184,7 +220,9 @@ int run()
                 logLine("AUDIO ok %s", info.c_str());
                 audio = device.get();
                 const auto st = device->stats();
-                player.audioLatencyFrames = static_cast<int>(st.periodFrames * static_cast<unsigned>(number(settings, "audio_periods", 3)));
+                // The buffer the driver granted (AlsaOutput clamps audio_periods to 2–8, the driver rounds).
+                player.audioLatencyFrames = static_cast<int>(st.bufferFrames > 0 ? st.bufferFrames
+                                                             : st.periodFrames * static_cast<unsigned>(number(settings, "audio_periods", 3)));
                 break;
             }
             logLine("AUDIO %s unavailable: %s", std::string(device->id()).c_str(), info.c_str());

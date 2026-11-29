@@ -13,10 +13,13 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <thread>
 #include <vector>
 
 namespace app
@@ -177,15 +180,37 @@ struct GlDisplay::Impl
     juce::Image image {juce::Image::ARGB, Screen::kWidth, Screen::kHeight, true, juce::SoftwareImageType()};
     std::vector<Vertex> vertices;
     std::string capturePath; // the next frame goes there as a PNG (capture())
+    Screen* screen = nullptr; // told how a screenshot went (the UI shown, when it is the Screen)
+    std::thread writer;       // the last screenshot's PNG encoder and writer
+    std::atomic<bool> writing {false}; // until the writer has reported (then it only has to return)
 
-    // The frame just drawn (before the swap), as the panel shows it: read back, flipped, written as a PNG.
-    void writeCapture(int x, int y, int w, int h)
+    // The frame just drawn (before the swap), as the panel shows it: read back here (fast), flipped, encoded and
+    // written on a short-lived thread so the frame loop does not wait for the PNG or the stick. One at a time: the
+    // screen asks for the next only after this one reported, or gave it up after 10 s (a hung stick); a request while
+    // the writer still works is refused with Screen::kShotBusy, never waited for. Only the destructor waits for it.
+    void capture(int x, int y, int w, int h)
     {
-        const std::string path = std::move(capturePath);
+        std::string path = std::move(capturePath);
         capturePath.clear();
+        if (writing.load())
+        {
+            logLine("SCREENSHOT %s refused: still writing the last one", path.c_str());
+            if (screen != nullptr)
+                screen->screenshotDone(path, false, Screen::kShotBusy);
+            return;
+        }
         std::vector<std::uint8_t> rgba(static_cast<std::size_t>(w * h * 4));
         glPixelStorei(GL_PACK_ALIGNMENT, 1);
         glReadPixels(x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+        if (writer.joinable())
+            writer.join(); // done: it has reported and only returns
+        writing = true;
+        writer = std::thread([this, path = std::move(path), rgba = std::move(rgba), w, h] { writePng(path, rgba, w, h); });
+    }
+
+    void writePng(const std::string& path, const std::vector<std::uint8_t>& rgba, int w, int h)
+    {
+        nameThisThread("screenshot");
         juce::Image shot(juce::Image::RGB, w, h, false, juce::SoftwareImageType());
         {
             juce::Image::BitmapData bits(shot, juce::Image::BitmapData::writeOnly);
@@ -196,12 +221,46 @@ struct GlDisplay::Impl
                     bits.setPixelColour(col, row, juce::Colour(src[0], src[1], src[2]));
             }
         }
-        const juce::File file(path);
-        file.deleteFile();
-        juce::FileOutputStream out(file);
-        juce::PNGImageFormat png;
-        const bool ok = out.openedOk() && png.writeImageToStream(shot, out);
-        logLine("SCREENSHOT %s %s (%dx%d)", ok ? "written" : "FAILED", path.c_str(), w, h);
+        juce::MemoryOutputStream png;
+        std::string error;
+        if (! juce::PNGImageFormat().writeImageToStream(shot, png))
+            error = "PNG encoding failed";
+        // To <path>.tmp, flushed to the stick, then renamed: the file is there whole or not at all.
+        const std::string tmp = path + ".tmp";
+        if (error.empty())
+        {
+            const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+            if (fd < 0)
+                error = std::strerror(errno);
+            else
+            {
+                const auto* at = static_cast<const char*>(png.getData());
+                std::size_t left = png.getDataSize();
+                while (left > 0 && error.empty())
+                {
+                    const ssize_t n = ::write(fd, at, left);
+                    if (n > 0)
+                        at += n, left -= static_cast<std::size_t>(n);
+                    else if (n < 0 && errno == EINTR)
+                        continue;
+                    else
+                        error = n < 0 ? std::strerror(errno) : "nothing written";
+                }
+                if (error.empty() && ::fsync(fd) != 0)
+                    error = std::strerror(errno);
+                if (::close(fd) != 0 && error.empty())
+                    error = std::strerror(errno);
+                if (error.empty() && ::rename(tmp.c_str(), path.c_str()) != 0)
+                    error = std::strerror(errno);
+                if (! error.empty())
+                    ::unlink(tmp.c_str());
+            }
+        }
+        logLine("SCREENSHOT %s %s (%dx%d)%s%s", error.empty() ? "written" : "FAILED", path.c_str(), w, h,
+                error.empty() ? "" : ": ", error.c_str());
+        if (screen != nullptr)
+            screen->screenshotDone(path, error.empty(), error);
+        writing = false;
     }
 
     bool fail(std::string& error, const char* what)
@@ -345,6 +404,10 @@ GlDisplay::GlDisplay() : impl_(std::make_unique<Impl>()) {}
 GlDisplay::~GlDisplay()
 {
     auto& d = *impl_;
+    // A screenshot being written: finished first, as it uses this object and reports to the screen (which outlives us).
+    // The one wait that cannot be avoided: a write hung on a failing stick holds up the quit here.
+    if (d.writer.joinable())
+        d.writer.join();
     if (d.root != nullptr)
         d.root->setCachedComponentImage(nullptr);
     if (d.display != EGL_NO_DISPLAY)
@@ -418,6 +481,7 @@ bool GlDisplay::open(const platform::RendererEnv& env, std::string_view flavour,
     // The UI: shown without a desktop window. It takes no JUCE mouse clicks (touch comes from the platform), which
     // also keeps JUCE from creating juce::Desktop, whose X11 windowing crashes on the unit.
     d.root = &ui;
+    d.screen = dynamic_cast<Screen*>(&ui);
     ui.setInterceptsMouseClicks(false, false);
     ui.setVisible(true); // repaint() stops at an invisible component
     d.dirty = new DirtyAreas(ui);
@@ -460,7 +524,7 @@ bool GlDisplay::draw(const SceneInput& s)
     glEnableVertexAttribArray(0);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     if (! d.capturePath.empty())
-        d.writeCapture((d.width - w) / 2, (d.height - h) / 2, w, h);
+        d.capture((d.width - w) / 2, (d.height - h) / 2, w, h);
     return eglSwapBuffers(d.display, d.surface) != 0; // waits for vsync (swap interval 1)
 }
 

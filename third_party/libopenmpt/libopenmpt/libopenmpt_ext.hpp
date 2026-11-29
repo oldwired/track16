@@ -442,6 +442,12 @@ class track16_position {
 	//! The current row's length in seconds from the current speed and tempo, without the tempo factor and without pattern or fine pattern delays.
 	virtual double get_row_seconds() const = 0;
 
+	//! Rows started since the module was loaded: it changes with every row start, also when a row follows itself (a jump or loop to the same row); a row with a pattern delay counts once. Never reset (not by rewind or jumps either).
+	virtual std::uint64_t get_rows_started() const = 0;
+
+	//! The current row's length in ticks including pattern and fine pattern delays (known once its first tick was rendered); the row lasts get_row_seconds() * get_row_ticks() / speed.
+	virtual std::int32_t get_row_ticks() const = 0;
+
 }; // class track16_position
 
 

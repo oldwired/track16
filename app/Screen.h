@@ -90,8 +90,11 @@ public:
     SceneInput scene(double nowMs) const;
     void start();                                   // after audio started: scan the stick, autoplay
 
-    std::function<void()> onQuit; // SHIFT + BACK, or ↩ (long) on the screen
-    std::function<void(const std::string&)> onScreenshot; // SHIFT + HOME: the next frame to this PNG file
+    std::function<void()> onQuit; // SHIFT + BACK
+    // SHIFT + HOME: the next frame to this PNG file. Whoever writes it reports the outcome with screenshotDone().
+    std::function<void(const std::string&)> onScreenshot;
+    void screenshotDone(const std::string& path, bool ok, const std::string& error); // any thread
+    static constexpr const char* kShotBusy = "still writing the last one"; // the error of one refused for that
 
 private:
     struct Canvas;
@@ -114,10 +117,20 @@ private:
     void padPress(int pad0, int velocity, bool fromReader, double nowMs);
     void midiControl(int cc, int value, double nowMs); // a controller on the MIDI control channel
     void padRelease(int pad0, double nowMs);
+    void padsResync(double nowMs); // once per frame: hits the player counted but no UI event brought
     void event(const juce::String& text);
     // the single outs: the layout of the module that plays, its file, editing it
     void loadLayout();
     void saveLayout();
+    int utilityJack(std::uint8_t dest) const;  // the first jack of `dest` that carries no channels (−1: none)
+    int leaveJack(int jack0);                  // the channels on a jack that stopped carrying channels → MAIN; how many
+    void cycleJackSource(int jack0, double nowMs); // CH → CLEAN → RETURN → CLICK
+    // a state file: handed to the writer thread (writes a temp file, then renames it over the file; a failure is logged
+    // as `tag` and shown as "<shown> NOT SAVED"); `dirs` are made first
+    void writeState(const std::string& file, const std::string& text, const char* tag, const char* shown,
+                    std::vector<std::string> dirs);
+    bool pendingState(const std::string& file, std::string& text); // the text of a write not done yet, if any
+    void writerThread();
     void changeLayout(const juce::String& what, double nowMs);
     void setChannelDest(int channel, std::uint8_t dest);
     void outsStep(int step0, double nowMs); // a STEP key in the OUTS pad mode
@@ -126,7 +139,7 @@ private:
     // rows per MIDI beat: auto from the module's first row, or the one chosen with TEMPO (saved per module in
     // <dataDir>/rows_per_beat.txt)
     int beatAuto(const SongData&) const;
-    void applyBeat(const SongData&);
+    void applyBeat(const SongData&, const std::string& key, bool log);
     void stepBeat(int dir, bool backToAuto);
     bool beatKnob() const; // TEMPO sets the rows per beat: following a clock, or one comes in
     void loadBeats();
@@ -149,12 +162,18 @@ private:
     Density density_ = Density::Auto;
     std::shared_ptr<const SongData> song_;
     std::unique_ptr<Song> pending_; // waiting for the player to take it
-    int playingIndex_ = -1;
+    // The module's key for its saved state (the layout, the rows per beat): its path in the library ("folder/name"),
+    // of the one playing and of the pending one. For a module in the root it is the bare file name, the key 0.3.0
+    // used for every module (still read as a fallback).
+    std::string songKey_, pendingKey_;
+    bool pendingBeatLogged_ = false;
+    int requestedIndex_ = -1; // the last module asked for (PATTERN / SCENE step from it)
     // the loader thread
     struct LoadJob
     {
         int index = -1;
-        std::string path;
+        std::uint64_t serial = 0; // loadSerial_ when it was asked for: a result of an older request is dropped
+        std::string path, key;
         bool play = false, stems = false;
         int sampleRate = 44100, outStems = 0;
     };
@@ -169,36 +188,69 @@ private:
     std::mutex loadMutex_;
     std::condition_variable loadWake_;
     bool loadQuit_ = false, loadWanted_ = false;
+    std::uint64_t loadSerial_ = 0;
     LoadJob loadJob_;
     std::unique_ptr<Loaded> loaded_;
+    std::vector<std::unique_ptr<Loaded>> loadTrash_; // results dropped on the message thread, freed by the loader
     int lastMeasurements_ = 0;
+    // the writer thread: state files, off the message thread (an fsync on a slow stick takes up to hundreds of ms); the
+    // latest text per file wins, and ~Screen writes everything still waiting before it returns
+    struct StateWrite
+    {
+        std::string text;
+        const char* tag = "";
+        const char* shown = "";
+        std::vector<std::string> dirs;
+    };
+    std::thread writer_;
+    std::mutex writeMutex_;
+    std::condition_variable writeWake_;
+    bool writeQuit_ = false;
+    std::map<std::string, StateWrite> writes_;     // file → waiting
+    std::string writingFile_;                      // the one being written, and its text
+    std::string writingText_;
+    std::vector<std::string> writeFailed_;         // the messages for frame() to show
     // the prober thread
     std::thread prober_;
     std::atomic<bool> probeQuit_ {false};
     std::mutex probeMutex_;
     std::vector<std::pair<int, ModuleInfo>> probed_; // done since the last frame
-    std::array<std::uint16_t, 16> padHits_ {}; // presses per pad, as the player counts them (Player::push)
+    // Pad hits as the player numbers them (Player::push counts every hit; its release must name the same number):
+    // padSeen_ the newest hit this screen has seen pressed, padHit_ the one each held pad is, padBehindMs_ since when
+    // the player has counted hits this screen never saw (−1: none), so a lost UI event cannot strand a pad for good.
+    std::array<std::uint16_t, 16> padSeen_ {}, padHit_ {};
+    std::array<double, 16> padBehindMs_ {};
     bool shift_ = false;
     bool driveSeen_ = false, stripHold_ = false;
     int stripMode_ = 0; // Player::StripPitch
-    int orderPage_ = 0, touchRow_ = -1;
+    // The order page on the STEP keys (SHIFT + STEP n picks one); it follows the playing order when that moves to another
+    // page. followOrder_: the playing order last seen (−1: none yet, after a load).
+    int orderPage_ = 0, followOrder_ = -1;
     std::uint64_t mutes_ = 0, solos_ = 0;
     std::uint64_t padsHeld_ = 0;
     std::uint32_t stepsHeld_ = 0; // STEP keys down (bit 0 = STEP 1)
     outs::Layout layout_, outsShown_;
     std::string layoutFile_;
     bool layoutDirty_ = false;
-    std::map<std::string, int> beats_; // module file name → rows per beat chosen with TEMPO
+    // module key → rows per beat chosen with TEMPO; 0: the automatic choice, written only to override an entry under
+    // the bare file name (the key of 0.3.0 and before, still read)
+    std::map<std::string, int> beats_;
     bool beatsDirty_ = false;
     double beatsSaveMs_ = 0;
     double layoutSaveMs_ = 0, outsMeterMs_ = 0;
-    double lastFrameMs_ = 0, backDownMs_ = -1;
+    double lastFrameMs_ = 0;
     static constexpr double kEventMs = 4000; // how long a message stays in the status row
     double eventUntilMs_ = 0;
     juce::String statusBase_;
     std::array<double, 16> padHitMs_ {};
-    std::array<float, kMaxChannels> peakHold_ {}; // the rain's level peaks, and when each was reached
-    std::array<double, kMaxChannels> peakHeldMs_ {};
+    // every channel of the module, also past the 64 the pads and the engine's masks reach
+    std::vector<float> peakHold_; // the rain's level peaks, and when each was reached
+    std::vector<double> peakHeldMs_;
+    // screenshots: the one asked for (until its writer reports, or a timeout), and the reports (from the writer's thread)
+    std::string shotPath_;
+    double shotAskedMs_ = 0;
+    std::mutex shotMutex_;
+    std::vector<std::pair<std::string, std::string>> shotDone_; // path, error ("" = written)
     double lastRainMs_ = 0;
     // the scene
     std::vector<SceneRect> rects_, overlay_;

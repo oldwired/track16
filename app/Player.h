@@ -11,7 +11,8 @@
 // Positions: every move while playing (the stutter loop, the pattern loop, quantized jumps, the loop's return) is
 // scheduled as "the row after this one" through libopenmpt's track16_position extension, so it happens exactly at a
 // row boundary, costs nothing (no seek simulation) and leaves playing voices alone. Only jumps while paused and STOP
-// move at once. Rendering runs in chunks of kChunk frames, so a new row is seen within 0.7 ms of its start.
+// move at once. Rendering runs in chunks of kChunk frames, so a new row is seen within 0.7 ms of its start (by
+// libopenmpt's count of rows started, so a row that follows itself is a new row too; a pattern delay is not).
 //
 // Analog filter (with the filter loop's FilterSend port and the return on inputs 2/3): channels that go through the
 // filter play on the song's "wet" instance, the rest on the "dry" one (complementary mute masks). Routes:
@@ -26,6 +27,11 @@
 // one leaves. Those streams are delayed like MAIN, so they stay sample-aligned with it, and take GAIN and the strip's
 // volume but not MAIN VOLUME. A jack can carry a utility signal instead: the clean mix (MAIN's channels before the
 // filter and DRIVE), the filter's return, or a click on the beat.
+//
+// Mutes (and the channels a solo leaves out) go to muteTo instead of stopping, when it is set (mute_to, OUT 3-4 by
+// default): the channel leaves MAIN and plays only on that output, through the out pool like any single out. Real
+// mutes are what is left: muteTo off, its jacks carrying a utility signal, no free instance in the pool, or a channel
+// that already plays only there (else its mute would change nothing).
 //
 // MIDI in (app/Midi.h reads the ports): notes play live voices, by MIDI channel (the voice of the module channel with
 // that number, the selected instrument, or the kit on midiKitChannel); pitch bend and the mod wheel bend them and add
@@ -45,6 +51,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -81,6 +88,19 @@ public:
     {
         const float x = static_cast<float>(std::clamp(value1023, 0, 1023)) / 1023.0f;
         return 1.0f + 3.0f * x * x;
+    }
+
+    // The soft clip before the DACs (input and output in units of the DAC's full scale, |out| ≤ 1): exactly linear up
+    // to the knee, kClipKnee = 0.75 (−2.5 dBFS), then a parabola that leaves the line with its slope (no kink) and
+    // meets the ceiling flat at 2 − kClipKnee = 1.25 (+1.9 dBFS); above that it holds 1. With main_gain=0.5 a
+    // full-scale module sits at 0.5, so it has 3.5 dB of bit-exact headroom (GAIN, DRIVE) and the clip rounds only the
+    // top 2.5 dB of the DAC's 6 dB above it.
+    static constexpr float kClipKnee = 0.75f;
+    static float softClip(float x) noexcept
+    {
+        const float a = std::min(std::fabs(x), 2.0f - kClipKnee);
+        const float t = std::max(a - kClipKnee, 0.0f);
+        return std::copysign(a - t * t * (0.25f / (1.0f - kClipKnee)), x);
     }
 
     Player();
@@ -141,6 +161,7 @@ public:
     std::atomic<bool> patternLoop {false};
     std::atomic<bool> masterFilter {false};
     std::atomic<std::uint64_t> muteMask {0}, soloMask {0};
+    std::atomic<std::uint8_t> muteTo {outs::kMain}; // where muted channels play (outs::kMain: nowhere, a real mute)
     std::atomic<float> tempoFactor {1.0f}, pitchSemitones {0.0f};
     std::atomic<float> stripPitchRange {12.0f}; // PITCH strip: ± semitones at its ends
     std::atomic<int> drive {0};            // the DRIVE pot, 0…1023
@@ -189,6 +210,7 @@ public:
     FilterRoute route() const noexcept { return static_cast<FilterRoute>(route_.load(std::memory_order_relaxed)); }
     float channelLevel(int ch) const noexcept { return ch >= 0 && ch < kMaxChannels ? vu_[static_cast<std::size_t>(ch)].load(std::memory_order_relaxed) : 0.0f; }
     std::uint64_t padHeld() const noexcept { return padHeld_.load(std::memory_order_relaxed); }
+    std::uint16_t padHits(int pad0) const noexcept { return padHits_[static_cast<std::size_t>(pad0 & 15)].load(std::memory_order_relaxed); } // push()'s count: the newest hit's number
     int latencyFrames() const noexcept { return latency_.load(std::memory_order_relaxed); }
     bool latencyMeasured() const noexcept { return latencyMeasured_.load(std::memory_order_relaxed); }
     bool measuring() const noexcept { return measuring_.load(std::memory_order_relaxed); } // the loop latency (or waiting to)
@@ -279,6 +301,7 @@ private:
     void clockRow(std::uint64_t frame) noexcept;
     void flushPulses(std::uint64_t frame) noexcept;
     void clockChunk(std::uint64_t from, std::uint64_t to) noexcept;
+    double rowLengthFrames() const noexcept;
     int pulsesPerRow() const noexcept;
     // MIDI in
     struct Realtime
@@ -313,6 +336,7 @@ private:
     bool playingNow_ = false, startedOnce_ = false;
     int order_ = 0, row_ = 0, pattern_ = 0;
     std::uint64_t frame_ = 0, periodFrame_ = 0, periodNs_ = 0, rowFrame_ = 0;
+    std::uint64_t rowsStarted_ = 0; // libopenmpt's count of rows started (track16_position), at the last read
     double rowFrames_ = 0;
     int pendingJump_ = -1, pendingQuant_ = 0;
     // the next row: the module's own (captured at each row start), and ours when we override it
@@ -339,6 +363,7 @@ private:
     std::array<std::uint16_t, 16> padHitOn_ {}; // the hit each pad's last PadOn was
     std::uint64_t appliedMuted_ = 0, appliedDry_ = ~0ull, appliedWet_ = ~0ull; // mutes (all instances), silence per instance
     std::uint64_t seenMute_ = ~0ull, seenSolo_ = ~0ull;
+    std::uint8_t seenMuteTo_ = 0xFF;
     bool masksDirty_ = true, masksForce_ = true;
     // pads (Play / Kit): the channel each pad's note plays on
     std::array<int, 16> padChannel_ {};
@@ -383,7 +408,7 @@ private:
     int delayWrite_ = 0, delayNow_ = 0, delayPrev_ = 0, fadeDelay_ = 0;
     // MIDI clock and notes
     int pulsesLeft_ = 0, pulsesPerRow_ = 6;
-    double pulseStep_ = 0, nextPulse_ = 0;
+    double pulseStep_ = 0, nextPulse_ = 0, pulseRowLen_ = 0; // pulseRowLen_: the row length the pulses are spaced by (0: measured)
     std::array<int, 16> midiNoteOn_ {};
     bool midiNotesWas_ = false;
     // latency measurement: −1 waiting (for armMeasure, or a quiet route), 0 the noise floor, 1 the click, 2 done

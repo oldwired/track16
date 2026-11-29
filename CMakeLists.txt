@@ -25,9 +25,17 @@ endif()
 if(CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_PROCESSOR STREQUAL "arm")
     set(PLATFORM imx6)
     set(GL_ARCH arm)
-else()
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
     set(PLATFORM linux)
     set(GL_ARCH x86_64)
+else()
+    # tools/gen-gl-dispatch.py writes the GL dispatch stubs in assembly for arm and x86_64 only. Configuring still
+    # works (track16_preview needs no stubs, scripts/preview.sh on an arm64 machine); building the app fails below.
+    set(PLATFORM linux)
+    set(GL_ARCH "")
+    string(CONCAT GL_ARCH_ERROR "The Linux desktop app needs an x86_64 machine (this one is ${CMAKE_SYSTEM_PROCESSOR}): "
+                                "tools/gen-gl-dispatch.py has no GL dispatch stubs for it. For the unit: scripts/build-unit.sh")
+    message(STATUS "${GL_ARCH_ERROR}")
 endif()
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_package(Threads REQUIRED)
@@ -85,9 +93,6 @@ target_include_directories(code PUBLIC hw ${CMAKE_SOURCE_DIR} ${GENERATED})
 target_link_libraries(code PUBLIC juce PRIVATE app_fonts PUBLIC ALSA::ALSA X11::X11 Threads::Threads ${CMAKE_DL_LIBS})
 target_link_libraries(code PUBLIC openmpt)
 target_compile_options(code PRIVATE -Wall -Wextra -Wshadow $<$<CONFIG:Release>:-O3>)
-# The synth: let GCC vectorise float loops for NEON (NEON flushes denormals anyway).
-set_source_files_properties(app/Synth.cpp PROPERTIES COMPILE_OPTIONS
-    "-fno-math-errno;-fno-trapping-math;$<$<BOOL:${CMAKE_CROSSCOMPILING}>:-funsafe-math-optimizations>")
 if(CMAKE_CROSSCOMPILING)
     target_compile_options(code PRIVATE -ffunction-sections -fdata-sections)
     add_link_options(-Wl,--gc-sections)
@@ -106,12 +111,20 @@ set_target_properties(${APP_NAME} PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BI
 
 # GL dispatch: a stub for every egl*/gl*/fb* function the code calls, bound at run time to one driver flavour (the
 # unit's GPU driver comes in -fb and -x11 flavours that must not be mixed), so no GL library is linked.
+if(NOT GL_ARCH)
+    add_custom_command(
+        OUTPUT ${GENERATED}/gldispatch_stubs.S ${GENERATED}/gldispatch_names.inc
+        COMMAND ${CMAKE_COMMAND} -E echo "${GL_ARCH_ERROR}"
+        COMMAND ${CMAKE_COMMAND} -E false
+        VERBATIM)
+else()
 add_custom_command(
     OUTPUT ${GENERATED}/gldispatch_stubs.S ${GENERATED}/gldispatch_names.inc
     COMMAND Python3::Interpreter ${CMAKE_SOURCE_DIR}/tools/gen-gl-dispatch.py --arch ${GL_ARCH} ${CMAKE_NM} ${GENERATED}
             $<TARGET_FILE:code>
     DEPENDS code tools/gen-gl-dispatch.py
     VERBATIM)
+endif()
 target_sources(${APP_NAME} PRIVATE ${GENERATED}/gldispatch_stubs.S)
 
 # The boot menu reads the name, version, id and a 128 × 128 icon from an ELF note, without running the program.

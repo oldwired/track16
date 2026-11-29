@@ -6,6 +6,7 @@
 #include "ProjectIdentity.h"
 #include "controls/ControlNames.h"
 
+#include <fcntl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -13,10 +14,12 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <sstream>
 
 namespace app
 {
@@ -52,6 +55,55 @@ bool assign(T& field, const T& v)
 }
 
 inline std::uint64_t bit(int ch) noexcept { return ch >= 0 && ch < 64 ? (1ull << ch) : 0ull; }
+
+// How far pad hit number a is ahead of b (the player's 16-bit count wraps).
+inline int hitsAhead(std::uint16_t a, std::uint16_t b) noexcept { return static_cast<std::int16_t>(static_cast<std::uint16_t>(a - b)); }
+
+// A module's saved state is keyed by its path in the library, "folder/name" (the bare name in the library's root).
+// As a file name: '/', '\', '%' and control characters percent-encoded ("Remix%2Fsong.xm"), so every key has its own
+// file and a module in the root keeps the name 0.3.0 gave it. File names end at 255 bytes, with ".txt.tmp" while one
+// is written: a longer name is cut to 230 bytes (not inside a UTF-8 character or a %XX) plus '~' and the key's 64-bit
+// FNV-1a hash in hex, still unique per key.
+std::string keyFileName(const std::string& key)
+{
+    constexpr std::size_t kMaxName = 255 - 8, kKeep = 230;
+    std::string out;
+    for (const char ch : key)
+    {
+        const auto u = static_cast<unsigned char>(ch);
+        if (ch == '/' || ch == '\\' || ch == '%' || u < 32)
+        {
+            char hex[4];
+            std::snprintf(hex, sizeof hex, "%%%02X", u);
+            out += hex;
+        }
+        else
+            out += ch;
+    }
+    if (out.size() <= kMaxName)
+        return out;
+    std::size_t cut = kKeep;
+    while (cut > 0 && (static_cast<unsigned char>(out[cut]) & 0xC0) == 0x80) // out[cut] is the first byte dropped
+        --cut;
+    if (cut >= 1 && out[cut - 1] == '%')
+        cut -= 1;
+    else if (cut >= 2 && out[cut - 2] == '%')
+        cut -= 2;
+    std::uint64_t hash = 14695981039346656037ull;
+    for (const char ch : key)
+        hash = (hash ^ static_cast<unsigned char>(ch)) * 1099511628211ull;
+    char tail[20];
+    std::snprintf(tail, sizeof tail, "~%016llx", static_cast<unsigned long long>(hash));
+    return out.substr(0, cut) + tail;
+}
+// 0.3.0's file name for a module's layout: the bare file name, '/', '\' and control characters as '_'.
+std::string legacyFileName(std::string name)
+{
+    for (char& ch : name)
+        if (ch == '/' || ch == '\\' || static_cast<unsigned char>(ch) < 32)
+            ch = '_';
+    return name;
+}
 
 // ARGB with alpha 0…1 (the scene premultiplies).
 inline std::uint32_t argb(std::uint32_t rgb, float alpha) noexcept
@@ -167,6 +219,7 @@ struct Screen::StatusRow final : juce::Component
 struct Screen::ContextBar final : juce::Component
 {
     juce::String order, row, speed, bpm, title, info;
+    juce::String orderCaption {"ORDER"}; // with the STEP keys' order page when the module has more than one
     std::array<juce::String, 4> modeName {"FILTER", "MUTE", "LOOP", "PLAY"}, modeSub;
     int mode = 1;
     bool queued = false, externalClock = false; // externalClock: BPM is the MIDI clock's (caption EXT BPM)
@@ -180,7 +233,7 @@ struct Screen::ContextBar final : juce::Component
         g.setColour(c::surface2);
         g.fillRoundedRectangle(L::slotA, theme::radiusM);
         theme::glyph(g, theme::Glyph::Back, L::slotA.getX() + 34, L::slotA.getY() + 22, 24, c::text1);
-        split(g, L::slotB, "ORDER", order, queued ? c::warn : c::text1, "ROW", row);
+        split(g, L::slotB, orderCaption, order, queued ? c::warn : c::text1, "ROW", row);
         split(g, L::slotC, "SPEED", speed, c::text1, externalClock ? "EXT BPM" : "BPM", bpm);
         // The readout: title and info, in the space before the mode buttons.
         {
@@ -204,8 +257,8 @@ struct Screen::ContextBar final : juce::Component
             theme::text(g, r.getCentreX(), r.getY() + 56, Align::Centre, Text::Caption, sel ? c::accent : c::text2, modeSub[static_cast<std::size_t>(i)]);
         }
     }
-    static void split(juce::Graphics& g, juce::Rectangle<float> r, const char* capA, const juce::String& valA, juce::Colour inkA,
-                      const char* capB, const juce::String& valB)
+    static void split(juce::Graphics& g, juce::Rectangle<float> r, const juce::String& capA, const juce::String& valA, juce::Colour inkA,
+                      const juce::String& capB, const juce::String& valB)
     {
         g.setColour(c::surface2);
         g.fillRoundedRectangle(r, theme::radiusM);
@@ -572,9 +625,11 @@ Screen::Screen(Player& player, Midi& midi, ScreenConfig config) : player_(player
     overlay_.reserve(256);
     glyphs_.reserve(16384);
     padHitMs_.fill(-1e9);
+    padBehindMs_.fill(-1);
     setView(View::Library);
     setSize(kWidth, kHeight);
     loader_ = std::thread([this] { loaderThread(); });
+    writer_ = std::thread([this] { writerThread(); });
 }
 
 Screen::~Screen()
@@ -593,6 +648,13 @@ Screen::~Screen()
         saveLayout();
     if (beatsDirty_)
         saveBeats();
+    {
+        std::lock_guard<std::mutex> lock(writeMutex_);
+        writeQuit_ = true; // the writer writes what is waiting, then ends
+    }
+    writeWake_.notify_all();
+    if (writer_.joinable())
+        writer_.join();
     canvas_->deleteAllChildren();
     setLookAndFeel(nullptr);
 }
@@ -642,12 +704,16 @@ void Screen::loadEntry(int index, bool play)
     const auto& list = library_.entries();
     if (index < 0 || index >= static_cast<int>(list.size()))
         return;
+    const auto& entry = list[static_cast<std::size_t>(index)];
     {
         std::lock_guard<std::mutex> lock(loadMutex_);
-        loadJob_ = {index, list[static_cast<std::size_t>(index)].path, play, player_.stems(), player_.sampleRate(), config_.outStems};
-        loadWanted_ = true; // a newer request replaces one that has not started
+        // A newer request replaces one that has not started; one that has is dropped when it is done (loaderThread).
+        loadJob_ = {index, ++loadSerial_, entry.path, entry.folder.empty() ? entry.name : entry.folder + "/" + entry.name,
+                    play, player_.stems(), player_.sampleRate(), config_.outStems};
+        loadWanted_ = true;
     }
     loadWake_.notify_all();
+    requestedIndex_ = index;
     browser_->select(index);
     event("LOADING " + juce::String::fromUTF8(list[static_cast<std::size_t>(index)].name.c_str()));
 }
@@ -658,9 +724,18 @@ void Screen::loaderThread()
     std::unique_lock<std::mutex> lock(loadMutex_);
     for (;;)
     {
-        loadWake_.wait(lock, [this] { return loadQuit_ || loadWanted_; });
+        loadWake_.wait(lock, [this] { return loadQuit_ || loadWanted_ || ! loadTrash_.empty(); });
         if (loadQuit_)
             return;
+        if (! loadTrash_.empty()) // results takeLoaded() dropped: freed here, not on the message thread
+        {
+            auto trash = std::move(loadTrash_);
+            loadTrash_.clear();
+            lock.unlock();
+            trash.clear();
+            lock.lock();
+            continue;
+        }
         auto result = std::make_unique<Loaded>();
         result->job = loadJob_;
         loadWanted_ = false;
@@ -670,7 +745,15 @@ void Screen::loaderThread()
                                 config_.stereoSeparation, config_.interpolation, result->error);
         result->ms = nowMs() - t0;
         lock.lock();
-        loaded_ = std::move(result); // replaces a result frame() has not taken yet (a newer pick wins)
+        if (result->job.serial == loadSerial_)
+            loaded_ = std::move(result); // replaces a result frame() has not taken yet
+        else // asked for something else while this one loaded: never play it (freed here, not on the message thread)
+        {
+            logLine("LOAD %s dropped: a newer module was asked for (%.0f ms)", result->job.path.c_str(), result->ms);
+            lock.unlock();
+            result.reset();
+            lock.lock();
+        }
     }
 }
 
@@ -681,6 +764,14 @@ void Screen::takeLoaded()
     {
         std::lock_guard<std::mutex> lock(loadMutex_);
         r = std::move(loaded_);
+        if (r && r->job.serial != loadSerial_)
+        {
+            // A newer request came after it was done: the loader thread brings that one, and frees this one (several
+            // libopenmpt instances: too slow for the message thread).
+            logLine("LOAD %s dropped: a newer module was asked for", r->job.path.c_str());
+            loadTrash_.push_back(std::move(r));
+            loadWake_.notify_all();
+        }
     }
     if (! r)
         return;
@@ -697,7 +788,8 @@ void Screen::takeLoaded()
     event("LOADED " + juce::String::fromUTF8(d.title.c_str()) + (r->job.play ? "" : "  " + kDot + "  PLAY STARTS IT"));
     r->song->playOnAdopt = r->job.play;
     pending_ = std::move(r->song); // replaces one the player has not taken yet
-    playingIndex_ = r->job.index;
+    pendingKey_ = r->job.key;
+    pendingBeatLogged_ = false;
     browser_->playing = r->job.index;
     if (r->job.index >= 0 && static_cast<std::size_t>(r->job.index) < browser_->info.size())
         browser_->info[static_cast<std::size_t>(r->job.index)] = {d.type, d.title, d.channels, d.durationSeconds};
@@ -707,6 +799,7 @@ void Screen::takeLoaded()
     player_.page = 0;
     player_.instrument = 0;
     orderPage_ = 0;
+    followOrder_ = -1;
 }
 
 int Screen::pageCount() const
@@ -714,14 +807,17 @@ int Screen::pageCount() const
     if (! song_)
         return 1;
     const auto mode = static_cast<PadMode>(player_.padMode.load());
+    if (mode == PadMode::Loop) // the loop lengths: one page
+        return 1;
     const int n = mode == PadMode::Kit || mode == PadMode::Play ? std::max(song_->numInstruments, song_->numSamples) : song_->channels;
     return std::clamp((std::min(n, kMaxChannels) + 15) / 16, 1, 4);
 }
 
 void Screen::setPadMode(PadMode mode, bool samePressed)
 {
+    static const char* const names[] = {"FILTER", "MUTE", "LOOP", "PLAY", "KIT", "OUTS: HOLD PADS + STEP 1-8"};
     const auto now = static_cast<PadMode>(player_.padMode.load());
-    if (now == mode && samePressed)
+    if (now == mode && samePressed && pageCount() > 1)
     {
         player_.page = (player_.page.load() + 1) % pageCount(); // the same mode again: the next page
         event("PADS PAGE " + juce::String(player_.page.load() + 1));
@@ -729,21 +825,38 @@ void Screen::setPadMode(PadMode mode, bool samePressed)
     }
     player_.padMode = static_cast<int>(mode);
     player_.page = 0;
-    static const char* const names[] = {"FILTER", "MUTE", "LOOP", "PLAY", "KIT", "OUTS: HOLD PADS + STEP 1-8"};
     event(juce::String("PADS: ") + names[static_cast<int>(mode)]);
 }
 
 void Screen::padPress(int pad0, int velocity, bool fromReader, double nowMs)
 {
-    ++padHits_[static_cast<std::size_t>(pad0)]; // the player counted this hit in push() (the reader's, or ours below)
-    padsHeld_ |= 1ull << pad0;
-    padHitMs_[static_cast<std::size_t>(pad0)] = nowMs;
-    if (! fromReader) // touch, scripts: no reader thread told the player
+    const auto p = static_cast<std::size_t>(pad0);
+    // Which hit this is, by the player's count (its release must name it). A reader thread pushed it before it queued
+    // this event, so it is the next one this screen has not seen; never beyond the player's count, though (this screen
+    // counted ahead once a lost event was made up for by padRelease or padsResync). Pushed here: the player's newest.
+    std::uint16_t hit = 0;
+    if (fromReader)
+    {
+        hit = static_cast<std::uint16_t>(padSeen_[p] + 1);
+        if (hitsAhead(hit, player_.padHits(pad0)) > 0)
+            hit = player_.padHits(pad0);
+    }
+    else // touch, MIDI remote, scripts: no reader thread told the player
+    {
         player_.push({static_cast<std::uint8_t>(pad0), static_cast<std::uint8_t>(velocity), 60, static_cast<std::int8_t>(pad0)});
+        hit = player_.padHits(pad0);
+    }
+    padSeen_[p] = padHit_[p] = hit;
+    padsHeld_ |= 1ull << pad0;
+    padHitMs_[p] = nowMs;
     const int index = player_.page.load() * 16 + pad0;
+    const int channels = song_ ? song_->channels : 0;
+    const int instruments = song_ ? std::max(song_->numInstruments, song_->numSamples) : 0;
     switch (static_cast<PadMode>(player_.padMode.load()))
     {
     case PadMode::Mute:
+        if (index >= channels) // no such channel: no mute or solo bit for it
+            break;
         if (shift_)
             solos_ ^= bit(index);
         else
@@ -752,7 +865,7 @@ void Screen::padPress(int pad0, int velocity, bool fromReader, double nowMs)
         player_.soloMask = solos_;
         break;
     case PadMode::Filter:
-        if (shift_)
+        if (shift_ && index < channels)
             player_.toggleFilterLatch(index);
         if (! player_.stems())
             event("FILTER NEEDS THE FILTER LOOP (filter_loop=1)");
@@ -762,11 +875,13 @@ void Screen::padPress(int pad0, int velocity, bool fromReader, double nowMs)
             player_.toggleLoopLatch();
         break;
     case PadMode::Play:
-        if (shift_)
+        if (shift_ && index >= instruments)
+            event("NO INSTRUMENT " + juce::String(index + 1) + ": " + juce::String(instruments) + " IN THIS MODULE");
+        else if (shift_)
         {
             player_.instrument = index;
-            if (song_ && index < static_cast<int>(song_->instrumentNames.size()))
-                event("INSTRUMENT " + juce::String(index + 1) + " " + juce::String::fromUTF8(song_->instrumentNames[static_cast<std::size_t>(index)].c_str()));
+            event("INSTRUMENT " + juce::String(index + 1) + " "
+                  + (index < static_cast<int>(song_->instrumentNames.size()) ? juce::String::fromUTF8(song_->instrumentNames[static_cast<std::size_t>(index)].c_str()) : juce::String()));
         }
         break;
     case PadMode::Kit:
@@ -833,14 +948,18 @@ int Screen::beatAuto(const SongData& d) const
     return rpb;
 }
 
-void Screen::applyBeat(const SongData& d)
+void Screen::applyBeat(const SongData& d, const std::string& key, bool log)
 {
-    const auto it = beats_.find(d.fileName);
-    const int automatic = beatAuto(d), rpb = it != beats_.end() ? it->second : automatic;
+    auto it = beats_.find(key);
+    if (it == beats_.end()) // 0.3.0 saved it under the bare file name
+        it = beats_.find(d.fileName);
+    const bool saved = it != beats_.end() && it->second > 0; // 0: the automatic choice, saved over an old entry
+    const int automatic = beatAuto(d), rpb = saved ? it->second : automatic;
     player_.rowsPerBeat = rpb;
-    logLine("BEAT %s: %d rows per beat (%s), typical row %.1f BPM", d.fileName.c_str(), rpb,
-            it != beats_.end() ? "saved" : config_.rowsPerBeat > 0 ? "rows_per_beat" : "auto",
-            d.rowSeconds > 0 ? 60.0 / (d.rowSeconds * rpb) : 0.0);
+    if (log)
+        logLine("BEAT %s: %d rows per beat (%s), typical row %.1f BPM", key.c_str(), rpb,
+                saved ? "saved" : config_.rowsPerBeat > 0 ? "rows_per_beat" : "auto",
+                d.rowSeconds > 0 ? 60.0 / (d.rowSeconds * rpb) : 0.0);
 }
 
 void Screen::stepBeat(int dir, bool backToAuto)
@@ -860,10 +979,12 @@ void Screen::stepBeat(int dir, bool backToAuto)
         rpb = Player::kRowsPerBeat[std::clamp(i + (dir > 0 ? 1 : -1), 0, n - 1)];
     }
     player_.rowsPerBeat = rpb;
-    if (rpb == automatic)
-        beats_.erase(song_->fileName);
+    if (rpb != automatic)
+        beats_[songKey_] = rpb;
+    else if (songKey_ != song_->fileName && beats_.count(song_->fileName) != 0)
+        beats_[songKey_] = 0; // auto, over the bare file name's entry (another folder's module of that name may use it)
     else
-        beats_[song_->fileName] = rpb;
+        beats_.erase(songKey_);
     beatsDirty_ = true;
     beatsSaveMs_ = lastFrameMs_ + 1500; // written once the turns pause
     event("CLOCK " + ratioText(rpb) + ": " + juce::String(rpb) + (rpb == 1 ? " ROW" : " ROWS") + " PER BEAT"
@@ -887,10 +1008,10 @@ void Screen::loadBeats()
         if (line.empty() || line[0] == '#')
             continue;
         const auto space = line.find(' ');
-        if (space == std::string::npos)
+        if (space == std::string::npos || space + 1 >= line.size() || line[0] < '0' || line[0] > '9')
             continue;
         const int rpb = std::atoi(line.substr(0, space).c_str());
-        if (rpb == Player::validRowsPerBeat(rpb))
+        if (rpb == 0 || rpb == Player::validRowsPerBeat(rpb))
             beats_[line.substr(space + 1)] = rpb;
     }
 }
@@ -900,20 +1021,99 @@ void Screen::saveBeats()
     beatsDirty_ = false;
     if (config_.dataDir.empty())
         return;
-    ::mkdir(config_.dataDir.c_str(), 0755);
-    const std::string file = config_.dataDir + "/rows_per_beat.txt";
-    std::ofstream out(file, std::ios::trunc);
-    out << "# Track16: rows per MIDI beat chosen with TEMPO, per module (rows, a space, the file name), see the README\n";
-    for (const auto& [name, rpb] : beats_)
-        out << rpb << ' ' << name << '\n';
-    if (! out)
-        logLine("BEAT cannot write %s", file.c_str());
+    std::string text = "# Track16: rows per MIDI beat chosen with TEMPO, per module (rows, a space, the module's path in the "
+                       "library; 0 = auto), see the README\n";
+    for (const auto& [key, rpb] : beats_)
+        text += std::to_string(rpb) + ' ' + key + '\n';
+    writeState(config_.dataDir + "/rows_per_beat.txt", text, "BEAT", "ROWS PER BEAT", {config_.dataDir});
+}
+
+// A state file, whole or not at all: written to <file>.tmp, flushed to the stick, then renamed over the old one (a
+// failed write or a pulled stick leaves the old file). On the writer thread: the message thread only queues the text
+// (a newer text for the same file replaces one still waiting). On failure: a log line and a message on the screen.
+void Screen::writeState(const std::string& file, const std::string& text, const char* tag, const char* shown,
+                        std::vector<std::string> dirs)
+{
+    {
+        std::lock_guard<std::mutex> lock(writeMutex_);
+        writes_[file] = {text, tag, shown, std::move(dirs)};
+    }
+    writeWake_.notify_all();
+}
+
+// What a file will hold once the writer is done with it (read your own write: a layout saved and loaded again at once).
+bool Screen::pendingState(const std::string& file, std::string& text)
+{
+    std::lock_guard<std::mutex> lock(writeMutex_);
+    if (const auto it = writes_.find(file); it != writes_.end())
+        text = it->second.text;
+    else if (file == writingFile_)
+        text = writingText_;
+    else
+        return false;
+    return true;
+}
+
+void Screen::writerThread()
+{
+    nameThisThread("writer");
+    std::unique_lock<std::mutex> lock(writeMutex_);
+    for (;;)
+    {
+        writeWake_.wait(lock, [this] { return writeQuit_ || ! writes_.empty(); });
+        if (writes_.empty()) // quit, with nothing left to write
+            return;
+        auto node = writes_.extract(writes_.begin());
+        const std::string& file = node.key();
+        StateWrite& w = node.mapped();
+        writingFile_ = file;
+        writingText_ = w.text;
+        lock.unlock();
+        for (const auto& dir : w.dirs)
+            ::mkdir(dir.c_str(), 0755);
+        const std::string tmp = file + ".tmp";
+        std::string error;
+        const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (fd < 0)
+            error = std::strerror(errno);
+        else
+        {
+            const char* at = w.text.data();
+            std::size_t left = w.text.size();
+            while (left > 0 && error.empty())
+            {
+                const ssize_t n = ::write(fd, at, left);
+                if (n > 0)
+                    at += n, left -= static_cast<std::size_t>(n);
+                else if (n < 0 && errno == EINTR)
+                    continue;
+                else
+                    error = n < 0 ? std::strerror(errno) : "nothing written";
+            }
+            if (error.empty() && ::fsync(fd) != 0)
+                error = std::strerror(errno);
+            if (::close(fd) != 0 && error.empty())
+                error = std::strerror(errno);
+            if (error.empty() && ::rename(tmp.c_str(), file.c_str()) != 0)
+                error = std::strerror(errno);
+            if (! error.empty())
+                ::unlink(tmp.c_str());
+        }
+        if (! error.empty())
+            logLine("%s cannot write %s: %s", w.tag, file.c_str(), error.c_str());
+        lock.lock();
+        writingFile_.clear();
+        writingText_.clear();
+        if (! error.empty())
+            writeFailed_.push_back(std::string(w.shown) + " NOT SAVED: " + error);
+    }
 }
 
 // The library's facts (format, channels, length, title) for every entry, one by one at the lowest priority, so the
 // list fills in while it is shown; the screen takes them each frame (takeProbed).
 void Screen::proberThread(std::vector<std::string> paths)
 {
+    nameThisThread("prober");
     ::setpriority(PRIO_PROCESS, static_cast<id_t>(::syscall(SYS_gettid)), 19);
     for (std::size_t i = 0; i < paths.size() && ! probeQuit_.load(); ++i)
     {
@@ -940,12 +1140,18 @@ void Screen::takeProbed()
 }
 
 // SHIFT + HOME: the next frame, as the panel shows it, to the first free <dataDir>/screenshots/track16-NNN.png (on
-// the stick: track16-data/track16/screenshots/).
+// the stick: track16-data/track16/screenshots/). The message comes when the writer reports (screenshotDone), so it is
+// not in the picture and only says "SCREENSHOT" for a file that is there.
 void Screen::screenshot()
 {
     if (! onScreenshot || config_.dataDir.empty())
     {
         event("NO SCREENSHOTS HERE");
+        return;
+    }
+    if (! shotPath_.empty())
+    {
+        event("SCREENSHOT: STILL WRITING THE LAST ONE");
         return;
     }
     const std::string dir = config_.dataDir + "/screenshots";
@@ -958,36 +1164,69 @@ void Screen::screenshot()
         struct stat st {};
         if (::stat((dir + "/" + name).c_str(), &st) == 0)
             continue;
-        onScreenshot(dir + "/" + name);
-        event("SCREENSHOT " + juce::String(name));
+        shotPath_ = dir + "/" + name;
+        shotAskedMs_ = lastFrameMs_;
+        onScreenshot(shotPath_);
         return;
     }
     event("SCREENSHOTS FULL (999)");
 }
 
-// The module's own layout (<dataDir>/outs/<file name>.txt), or the default one.
+void Screen::screenshotDone(const std::string& path, bool ok, const std::string& error)
+{
+    std::lock_guard<std::mutex> lock(shotMutex_);
+    shotDone_.emplace_back(path, ok ? std::string() : error.empty() ? std::string("not written") : error);
+}
+
+// The module's own layout (<dataDir>/outs/<key>.txt, else 0.3.0's file under its bare name), or the default one
+// (outs=). A file without a layout line counts as no file. Channels on a jack that carries no channels play on MAIN
+// (the engine's rule), so they are moved there.
 void Screen::loadLayout()
 {
     layoutFile_.clear();
     layout_ = outs::parse(config_.outsDefault);
+    bool fromFile = false;
     if (song_ && ! config_.dataDir.empty())
     {
-        std::string name = song_->fileName;
-        for (char& ch : name)
-            if (ch == '/' || ch == '\\' || static_cast<unsigned char>(ch) < 32)
-                ch = '_';
-        layoutFile_ = config_.dataDir + "/outs/" + name + ".txt";
-        if (std::ifstream in(layoutFile_); in)
+        const std::string dir = config_.dataDir + "/outs/";
+        layoutFile_ = dir + keyFileName(songKey_) + ".txt";
+        std::vector<std::string> files {layoutFile_};
+        if (const std::string legacy = dir + legacyFileName(song_->fileName) + ".txt"; legacy != layoutFile_)
+            files.push_back(legacy);
+        for (const auto& file : files)
         {
+            std::string text; // a write the writer has not finished is what the file will hold
+            const bool pending = pendingState(file, text);
+            std::ifstream disk;
+            if (! pending)
+                disk.open(file);
+            std::istringstream queued(text);
+            std::istream& in = pending ? static_cast<std::istream&>(queued) : disk;
+            if (! in)
+                continue;
             std::string line, all;
             while (std::getline(in, line))
-                if (! line.empty() && line[0] != '#')
+                if (line.find_first_not_of(" \t\r") != std::string::npos && line[0] != '#')
                     all += line + " ";
+            if (all.empty())
+            {
+                logLine("OUTS %s: no layout in it, ignored", file.c_str());
+                continue;
+            }
             layout_ = outs::parse(all);
-            logLine("OUTS %s: %s", layoutFile_.c_str(), outs::format(layout_).c_str());
+            fromFile = true;
+            logLine("OUTS %s: %s", file.c_str(), outs::format(layout_).c_str());
+            break;
         }
     }
-    layoutDirty_ = false;
+    int moved = 0;
+    for (int j = 0; j < outs::kJacks; ++j)
+        if (layout_.source[static_cast<std::size_t>(j)] != outs::Source::Channels)
+            moved += leaveJack(j);
+    if (moved > 0)
+        logLine("OUTS %d channel(s) on jacks that carry no channels: on MAIN", moved);
+    layoutDirty_ = fromFile && moved > 0; // the file then says what plays (the default stays as outs= says)
+    layoutSaveMs_ = lastFrameMs_ + 1500;
     player_.setOuts(layout_);
 }
 
@@ -996,12 +1235,41 @@ void Screen::saveLayout()
     layoutDirty_ = false;
     if (layoutFile_.empty())
         return;
-    ::mkdir(config_.dataDir.c_str(), 0755);
-    ::mkdir((config_.dataDir + "/outs").c_str(), 0755);
-    std::ofstream out(layoutFile_, std::ios::trunc);
-    out << "# Track16 single outs (" << (song_ ? song_->fileName : std::string()) << "), see the README\n" << outs::format(layout_) << "\n";
-    if (! out)
-        logLine("OUTS cannot write %s", layoutFile_.c_str());
+    writeState(layoutFile_, "# Track16 single outs (" + songKey_ + "), see the README\n" + outs::format(layout_) + "\n", "OUTS",
+               "OUTS LAYOUT", {config_.dataDir, config_.dataDir + "/outs"});
+}
+
+int Screen::utilityJack(std::uint8_t dest) const
+{
+    for (int j = 0; j < outs::kJacks; ++j)
+        if (((outs::jackMask(dest) >> j) & 1) != 0 && layout_.source[static_cast<std::size_t>(j)] != outs::Source::Channels)
+            return j;
+    return -1;
+}
+
+int Screen::leaveJack(int jack0)
+{
+    int moved = 0;
+    for (int c = 0; c < kMaxChannels; ++c)
+        if (((outs::jackMask(layout_.dest[static_cast<std::size_t>(c)]) >> jack0) & 1) != 0)
+        {
+            setChannelDest(c, outs::kMain);
+            moved += song_ && c < song_->channels ? 1 : 0;
+        }
+    return moved;
+}
+
+// What a jack carries, the next in the cycle. Channels on it (alone or in a pair) go back to MAIN when it stops
+// carrying channels: the engine would play them there anyway.
+void Screen::cycleJackSource(int jack0, double nowMs)
+{
+    auto& src = layout_.source[static_cast<std::size_t>(jack0)];
+    const bool left = src == outs::Source::Channels;
+    src = outs::nextSource(src);
+    const int moved = left ? leaveJack(jack0) : 0;
+    changeLayout("OUT " + juce::String(jack0 + 3) + ": " + outs::sourceLongName(src)
+                     + (moved > 0 ? "  " + kDot + "  " + juce::String(moved) + " CH BACK TO MAIN" : juce::String()),
+                 nowMs);
 }
 
 void Screen::changeLayout(const juce::String& what, double nowMs)
@@ -1033,6 +1301,12 @@ void Screen::outsStep(int s, double nowMs)
             return;
         const int j = s - 2;
         const std::uint8_t dest = s < 2 ? outs::kMain : outs::stepJack(j, (stepsHeld_ >> ((j ^ 1) + 2)) & 1);
+        if (const int u = utilityJack(dest); u >= 0) // the engine would keep them on MAIN
+        {
+            event("OUT " + juce::String(u + 3) + " CARRIES " + outs::sourceLongName(layout_.source[static_cast<std::size_t>(u)])
+                  + ": STEP " + juce::String(u + 3) + " ALONE FOR CHANNELS");
+            return;
+        }
         int count = 0;
         for (int p = 0; p < 16; ++p)
             if ((pads >> p) & 1)
@@ -1059,11 +1333,7 @@ void Screen::outsStep(int s, double nowMs)
         return;
     }
     if (s >= 2 && s <= 7)
-    {
-        auto& src = layout_.source[static_cast<std::size_t>(s - 2)];
-        src = outs::nextSource(src);
-        changeLayout("OUT " + juce::String(s + 1) + ": " + outs::sourceLongName(src), nowMs);
-    }
+        cycleJackSource(s - 2, nowMs);
 }
 
 void Screen::outsTouch(juce::Point<float> at, double nowMs)
@@ -1072,9 +1342,7 @@ void Screen::outsTouch(juce::Point<float> at, double nowMs)
     outsPage_->hit(at - kBody.getPosition(), row, column, jackSource);
     if (jackSource >= 0)
     {
-        auto& src = layout_.source[static_cast<std::size_t>(jackSource)];
-        src = outs::nextSource(src);
-        changeLayout("OUT " + juce::String(jackSource + 3) + ": " + outs::sourceLongName(src), nowMs);
+        cycleJackSource(jackSource, nowMs);
         return;
     }
     const int ch = player_.page.load() * 16 + row;
@@ -1085,13 +1353,14 @@ void Screen::outsTouch(juce::Point<float> at, double nowMs)
         setChannelDest(ch, outs::kMain);
     else if (column >= 0 && column < outs::kJacks)
     {
-        if (layout_.source[static_cast<std::size_t>(column)] != outs::Source::Channels)
+        const std::uint8_t dest = outs::tapJack(d, column);
+        if (const int u = utilityJack(dest); u >= 0) // the engine would keep it on MAIN
         {
-            event("OUT " + juce::String(column + 3) + " CARRIES " + outs::sourceLongName(layout_.source[static_cast<std::size_t>(column)])
+            event("OUT " + juce::String(u + 3) + " CARRIES " + outs::sourceLongName(layout_.source[static_cast<std::size_t>(u)])
                   + ": TAP ITS NAME FOR CHANNELS");
             return;
         }
-        setChannelDest(ch, outs::tapJack(d, column));
+        setChannelDest(ch, dest);
     }
     else if (column == 6 && d != outs::kMain)
         layout_.alsoMain ^= bit(ch);
@@ -1100,10 +1369,41 @@ void Screen::outsTouch(juce::Point<float> at, double nowMs)
     changeLayout("CH " + juce::String(ch + 1) + " ON " + juce::String(outs::destName(d)) + ((layout_.alsoMain & bit(ch)) ? " +MAIN" : ""), nowMs);
 }
 
+// The release names the hit its press was (padPress), so a release that arrives after the pad was hit again cannot
+// end the newer hit (the player ignores it). A release whose press this screen never saw (its event was lost): the
+// player's newest hit, the one the finger is lifting from.
 void Screen::padRelease(int pad0, double)
 {
+    const auto p = static_cast<std::size_t>(pad0);
+    std::uint16_t hit = padHit_[p];
+    if (((padsHeld_ >> pad0) & 1) == 0)
+        hit = padSeen_[p] = player_.padHits(pad0);
     padsHeld_ &= ~(1ull << pad0);
-    player_.padRelease(pad0, padHits_[static_cast<std::size_t>(pad0)]);
+    player_.padRelease(pad0, hit);
+}
+
+// Hits the player counted but this screen never saw pressed (a lost UI event: the reader pushes the hit first, then
+// queues the event), once the gap has lasted longer than any queued event can take: count from the player's number
+// again, so the next press and release name the right hit.
+void Screen::padsResync(double nowMs)
+{
+    for (int pad = 0; pad < 16; ++pad)
+    {
+        const auto p = static_cast<std::size_t>(pad);
+        const std::uint16_t counted = player_.padHits(pad);
+        if (counted == padSeen_[p])
+            padBehindMs_[p] = -1;
+        else if (padBehindMs_[p] < 0)
+            padBehindMs_[p] = nowMs;
+        else if (nowMs - padBehindMs_[p] >= 250)
+        {
+            logLine("PADS pad %d: %d hit(s) the screen never saw, counting from the player's", pad + 1, hitsAhead(counted, padSeen_[p]));
+            padSeen_[p] = counted;
+            if ((padsHeld_ >> pad) & 1)
+                padHit_[p] = counted;
+            padBehindMs_[p] = -1;
+        }
+    }
 }
 
 bool Screen::handle(const io::ControlEvent& e, double nowMs)
@@ -1214,7 +1514,7 @@ bool Screen::handle(const io::ControlEvent& e, double nowMs)
         else if (song_)
         {
             const int count = std::max(1, std::max(song_->numInstruments, song_->numSamples));
-            player_.instrument = (player_.instrument.load() + e.value + count) % count;
+            player_.instrument = ((player_.instrument.load() + e.value) % count + count) % count; // a turn may bring several detents
             const int i = player_.instrument.load();
             event("INSTRUMENT " + juce::String(i + 1) + " "
                   + (i < static_cast<int>(song_->instrumentNames.size()) ? juce::String::fromUTF8(song_->instrumentNames[static_cast<std::size_t>(i)].c_str()) : juce::String()));
@@ -1301,8 +1601,10 @@ bool Screen::handle(const io::ControlEvent& e, double nowMs)
         }
         else if (! library_.entries().empty())
         {
+            // From the module asked for last (loaded or not: one that fails to load is passed, quick presses step on),
+            // with none yet: the first (PATTERN) or the last (SCENE).
             const int n = static_cast<int>(library_.entries().size());
-            loadEntry(((playingIndex_ < 0 ? 0 : playingIndex_) + dir + n) % n, true);
+            loadEntry(requestedIndex_ < 0 ? (dir > 0 ? 0 : n - 1) : ((requestedIndex_ + dir) % n + n) % n, true);
         }
         break;
     }
@@ -1356,7 +1658,7 @@ bool Screen::handle(const io::ControlEvent& e, double nowMs)
                 if (s * 16 < song_->numOrders)
                 {
                     orderPage_ = s;
-                    event("ORDERS " + juce::String(s * 16) + "-" + juce::String(s * 16 + 15));
+                    event("ORDERS " + juce::String(s * 16 + 1) + "-" + juce::String(std::min(s * 16 + 16, song_->numOrders)));
                 }
             }
             else
@@ -1365,7 +1667,7 @@ bool Screen::handle(const io::ControlEvent& e, double nowMs)
                 if (order < song_->numOrders && song_->orderPattern(order) >= 0)
                 {
                     player_.jump(order, static_cast<Quantize>(player_.quantize.load()));
-                    event("JUMP TO ORDER " + juce::String(order));
+                    event("JUMP TO ORDER " + juce::String(order + 1));
                 }
             }
         }
@@ -1384,6 +1686,12 @@ void Screen::midiIn(const MidiMessageIn& m, double nowMs)
     const int status = m.bytes[0], type = status & 0xF0, channel = status & 0x0F;
     if (status >= 0xF0)
     {
+        if (status == 0xF3) // Song Select works on its own (midi_sync=0 only stops following the clock)
+        {
+            if (m.bytes[1] < library_.entries().size())
+                loadEntry(m.bytes[1], player_.playing());
+            return;
+        }
         if (! player_.midiSync.load())
             return;
         if (status == 0xFA)
@@ -1392,8 +1700,6 @@ void Screen::midiIn(const MidiMessageIn& m, double nowMs)
             event("MIDI CONTINUE: FOLLOWING THE CLOCK");
         else if (status == 0xFC)
             event("MIDI STOP");
-        else if (status == 0xF3 && m.bytes[1] < library_.entries().size())
-            loadEntry(m.bytes[1], player_.playing());
         return;
     }
     const bool control = channel == player_.midiControlChannel.load() - 1;
@@ -1472,6 +1778,39 @@ void Screen::frame(double nowMs, float fps)
     player_.collect();
     takeLoaded();
     takeProbed();
+    padsResync(nowMs);
+    // Screenshots written (or not) since the last frame; one that never reports is given up after 10 s.
+    {
+        std::vector<std::pair<std::string, std::string>> done;
+        {
+            std::lock_guard<std::mutex> lock(shotMutex_);
+            done.swap(shotDone_);
+        }
+        for (const auto& [path, error] : done)
+        {
+            if (path == shotPath_)
+                shotPath_.clear();
+            const juce::String name = juce::String::fromUTF8(path.c_str()).fromLastOccurrenceOf("/", false, false);
+            event(error.empty()         ? "SCREENSHOT " + name
+                  : error == kShotBusy  ? juce::String("SCREENSHOT: STILL WRITING THE LAST ONE") // the display refused it
+                                        : "SCREENSHOT FAILED: " + juce::String::fromUTF8(error.c_str()));
+        }
+        if (! shotPath_.empty() && nowMs - shotAskedMs_ > 10000)
+        {
+            logLine("SCREENSHOT %s: no report from the display, given up", shotPath_.c_str());
+            shotPath_.clear();
+        }
+    }
+    // State files the writer could not write.
+    {
+        std::vector<std::string> failed;
+        {
+            std::lock_guard<std::mutex> lock(writeMutex_);
+            failed.swap(writeFailed_);
+        }
+        for (const auto& message : failed)
+            event(juce::String::fromUTF8(message.c_str()));
+    }
     // The status row's lasting state, once a message has had its time: PLAYING: / PAUSED: / READY: <title>.
     if (nowMs >= eventUntilMs_)
     {
@@ -1501,7 +1840,8 @@ void Screen::frame(double nowMs, float fps)
     {
         std::shared_ptr<const SongData> data = pending_->data;
         const int beatBefore = player_.rowsPerBeat.load();
-        applyBeat(*data); // before the player starts it
+        applyBeat(*data, pendingKey_, ! pendingBeatLogged_); // before the player starts it; logged once per module
+        pendingBeatLogged_ = true;
         if (! player_.load(std::move(pending_))) // the player starts it itself when it should play (Song::playOnAdopt)
             player_.rowsPerBeat = beatBefore;
         else
@@ -1509,6 +1849,7 @@ void Screen::frame(double nowMs, float fps)
             if (layoutDirty_)
                 saveLayout(); // the last module's
             song_ = std::move(data);
+            songKey_ = pendingKey_;
             loadLayout();
             context_->set(context_->title, juce::String::fromUTF8(song_->title.c_str()));
             char info[160];
@@ -1580,11 +1921,23 @@ void Screen::frame(double nowMs, float fps)
     char t[48];
     if (song_)
     {
-        std::snprintf(t, sizeof t, "%02d/%02d", pos.order, std::max(0, song_->numOrders - 1));
+        // The STEP keys follow the playing order to its page when it moves to another one (a page picked with SHIFT +
+        // STEP stays until then, so a jump can be queued there).
+        if (pos.order != followOrder_)
+        {
+            if (followOrder_ < 0 || pos.order / 16 != followOrder_ / 16)
+                orderPage_ = std::clamp(pos.order / 16, 0, 15);
+            followOrder_ = pos.order;
+        }
+        const int orderPages = std::clamp((song_->numOrders + 15) / 16, 1, 16);
+        context_->set(context_->orderCaption, orderPages > 1 ? juce::String::fromUTF8("ORDER · PAGE ") + juce::String(orderPage_ + 1) + "/" + juce::String(orderPages)
+                                                             : juce::String("ORDER"));
+        // Orders 1-based, as the STEP keys, program change and the README count them (rows 0-based, as in trackers).
+        std::snprintf(t, sizeof t, "%02d/%02d", pos.order + 1, std::max(1, song_->numOrders));
         const int queued = player_.queuedOrder();
         context_->set(context_->queued, queued >= 0);
         if (queued >= 0)
-            std::snprintf(t, sizeof t, "%02d>%02d", pos.order, queued);
+            std::snprintf(t, sizeof t, "%02d>%02d", pos.order + 1, queued + 1);
         context_->set(context_->order, juce::String(t));
         std::snprintf(t, sizeof t, "%02d", pos.row);
         context_->set(context_->row, juce::String(t));
@@ -1604,6 +1957,7 @@ void Screen::frame(double nowMs, float fps)
     }
     else
     {
+        context_->set(context_->orderCaption, juce::String("ORDER"));
         context_->set(context_->order, juce::String("--"));
         context_->set(context_->row, juce::String("--"));
         context_->set(context_->speed, juce::String("--"));
@@ -1781,6 +2135,11 @@ void Screen::buildRain(double nowMs)
     // grey muted; white solo), a level bar with a peak tick that holds for a moment, and faint separators.
     const double dt = lastRainMs_ > 0 ? std::clamp((nowMs - lastRainMs_) / 1000.0, 0.0, 0.2) : 0.0;
     lastRainMs_ = nowMs;
+    if (peakHold_.size() < static_cast<std::size_t>(last)) // a column per channel, also past the 64 on the pads
+    {
+        peakHold_.resize(static_cast<std::size_t>(last), 0.0f);
+        peakHeldMs_.resize(static_cast<std::size_t>(last), 0.0);
+    }
     for (int ch = first; ch < last; ++ch)
     {
         const float x = columnX(ch);
@@ -1858,7 +2217,7 @@ void Screen::buildRain(double nowMs)
         }
         // The gutter: decimal row numbers, brighter on beats, white at the playhead.
         {
-            char num[8];
+            char num[12];
             std::snprintf(num, sizeof num, "%3d", row);
             const bool current = k == 0;
             const std::uint32_t ink = current ? kWhite : bar ? kRain : beat ? kGutterBeat : kGutter;
@@ -2071,7 +2430,25 @@ void Screen::lamps(io::LampFrame& f, double) const
             f[io::step(i + 1)] = s;
         }
     }
-    for (int i = 0; i < 16 && mode != PadMode::Outs; ++i)
+    // SHIFT: the order pages instead; the shown one green (lit white and dim white look too alike on the keys), the
+    // playing order's (when another) blinking white, a queued jump's blinking amber, the module's other pages dim white.
+    for (int i = 0; i < 16 && mode != PadMode::Outs && shift_; ++i)
+    {
+        LampState s {};
+        if (song_ && i * 16 < song_->numOrders)
+        {
+            if (i == orderPage_)
+                s = {LampMode::On, io::lampcolour::green, 0};
+            else if (queued >= 0 && queued / 16 == i)
+                s = {LampMode::BlinkFast, io::lampcolour::amber, 0};
+            else if (pos.order / 16 == i)
+                s = {LampMode::BlinkSlow, io::lampcolour::white, 0};
+            else
+                s = {LampMode::Dim, io::lampcolour::white, 0};
+        }
+        f[io::step(i + 1)] = s;
+    }
+    for (int i = 0; i < 16 && mode != PadMode::Outs && ! shift_; ++i)
     {
         const int order = orderPage_ * 16 + i;
         LampState s {};

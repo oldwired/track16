@@ -150,13 +150,16 @@ void PanelLink::run()
             {
             }
         }
-        if (r > 0 && (p[0].revents & POLLIN))
+        // An error or hang-up without POLLIN is reported at once by every poll(): read (it fails or comes back short)
+        // and sleep, as StripSource does, instead of spinning a core.
+        const bool failed = (p[0].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0;
+        if (r > 0 && ((p[0].revents & POLLIN) || failed))
         {
             const auto n = ::read(fd_, frame, sizeof frame);
             if (n != panel::kFrameBytes)
             {
                 shortReads_.fetch_add(1, std::memory_order_relaxed);
-                if (n < 0 && errno != EAGAIN && errno != EINTR)
+                if (failed || (n < 0 && errno != EAGAIN && errno != EINTR))
                     ::usleep(10000);
             }
             else if (! panel::rxFrameOk(frame))

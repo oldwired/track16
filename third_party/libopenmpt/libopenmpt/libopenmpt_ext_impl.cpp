@@ -423,6 +423,14 @@ namespace openmpt {
 		return m_sndFile->GetRowDuration( m_sndFile->m_PlayState.m_nMusicTempo, m_sndFile->m_PlayState.m_nMusicSpeed ) / 1000.0;
 	}
 
+	std::uint64_t module_ext_impl::get_rows_started() const {
+		return m_sndFile->m_track16RowsStarted;
+	}
+
+	std::int32_t module_ext_impl::get_row_ticks() const {
+		return static_cast<std::int32_t>( m_sndFile->m_PlayState.TicksOnRow() );
+	}
+
 	/* add stuff here */
 
 

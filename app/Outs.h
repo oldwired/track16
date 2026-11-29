@@ -56,6 +56,8 @@ Source nextSource(Source s) noexcept;   // the cycle CH → CLEAN → RETURN →
 
 std::string format(const Layout&);
 Layout parse(std::string_view text); // unknown fields are skipped
+// "3" … "8" → that jack in mono, "3-4" "5-6" "7-8" → the pair; anything else ("main", "off") → MAIN.
+std::uint8_t parseDest(std::string_view s);
 
 // The touchscreen's rule for a tap on jack `jack0` of a channel now at `dest`: the same mono jack again → MAIN; the
 // other jack of its pair → the pair; one jack of the pair it is on → the other jack alone; anything else → that jack.

@@ -155,8 +155,13 @@ void PanelDecoder::decode(const std::uint8_t* f, double t, EventBatch& out) noex
         else if (v >= kAnalogFullScale - config_.analogEndZone)
             v = kAnalogFullScale;
         const int last = analog_[i];
+        // Reaching a stop is always reported; leaving one is measured from the end zone's edge (where the snapped
+        // readings really are), so a pot resting on that edge (2↔4) stays at the stop instead of toggling 0↔4.
+        const int from = last == 0 ? config_.analogEndZone
+                       : last == kAnalogFullScale ? kAnalogFullScale - config_.analogEndZone
+                                                  : last;
         if (last < 0
-            || (v != last && (std::abs(v - last) >= config_.analogDeadband || v == 0 || v == kAnalogFullScale)))
+            || (v != last && (std::abs(v - from) >= config_.analogDeadband || v == 0 || v == kAnalogFullScale)))
         {
             analog_[i] = v;
             out.push({Kind::Value, a.control, static_cast<std::int16_t>(v), src, t});

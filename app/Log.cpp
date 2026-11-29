@@ -12,6 +12,7 @@
 
 #include <cstdarg>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 
@@ -31,12 +32,52 @@ void logLine(const char* fmt, ...)
     std::fflush(stdout);
 }
 
-void nameThisThread(const char* name) { prctl(PR_SET_NAME, reinterpret_cast<unsigned long>(name), 0, 0, 0); }
+namespace
+{
+alignas(16) char gAltStack[64 * 1024]; // the main thread's signal stack (installCrashLog)
+
+// Every other thread's: the alternate signal stack is per thread, and without one a stack overflow there faults again
+// in the handler and dies without a CRASH line. Freed when the thread ends.
+struct ThreadAltStack
+{
+    void* memory = nullptr;
+    ~ThreadAltStack()
+    {
+        if (memory == nullptr)
+            return;
+        stack_t off {};
+        off.ss_flags = SS_DISABLE;
+        ::sigaltstack(&off, nullptr);
+        std::free(memory);
+    }
+};
+thread_local ThreadAltStack tAltStack;
+} // namespace
+
+void nameThisThread(const char* name)
+{
+    prctl(PR_SET_NAME, reinterpret_cast<unsigned long>(name), 0, 0, 0);
+    stack_t now {};
+    if (::sigaltstack(nullptr, &now) != 0 || (now.ss_flags & SS_DISABLE) == 0)
+        return; // has one (the main thread: installCrashLog's)
+    constexpr std::size_t kSize = 32 * 1024;
+    void* memory = std::malloc(kSize);
+    if (memory == nullptr)
+        return;
+    stack_t ss {};
+    ss.ss_sp = memory;
+    ss.ss_size = kSize;
+    if (::sigaltstack(&ss, nullptr) != 0)
+    {
+        std::free(memory);
+        return;
+    }
+    tAltStack.memory = memory;
+}
 
 // ---- the crash report (freesp16's app/Diagnostics.cpp, plus a stack scan). Async-signal-safe: write() only. ----
 namespace
 {
-alignas(16) char gAltStack[64 * 1024];
 
 void put(const char* s) noexcept
 {
@@ -162,6 +203,8 @@ void onFatalSignal(int sig, siginfo_t* info, void* context) noexcept
         put(" sp=");
         putHex(sp = static_cast<std::uintptr_t>(uc->uc_mcontext.gregs[REG_RSP]));
     }
+#else
+    (void) context;
 #endif
     char name[17] = {};
     prctl(PR_GET_NAME, reinterpret_cast<unsigned long>(name), 0, 0, 0);

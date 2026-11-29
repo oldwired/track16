@@ -10,7 +10,8 @@ constexpr const char* kShort[] = {"ch", "clean", "ret", "click"};
 constexpr const char* kNames[] = {"CH", "CLEAN", "RETURN", "CLICK"};
 constexpr const char* kLong[] = {"CHANNELS", "CLEAN MIX", "FILTER RETURN", "CLICK"};
 
-// "3".."8" → jack 0–5, "3-4" "5-6" "7-8" → the pairs; anything else (also "main") → MAIN.
+} // namespace
+
 std::uint8_t parseDest(std::string_view s)
 {
     if (s.size() == 1 && s[0] >= '3' && s[0] <= '8')
@@ -19,7 +20,6 @@ std::uint8_t parseDest(std::string_view s)
         return pair((s[0] - '3') / 2);
     return kMain;
 }
-} // namespace
 
 std::string destName(std::uint8_t d)
 {
@@ -47,8 +47,12 @@ std::string format(const Layout& l)
         const auto d = l.dest[static_cast<std::size_t>(c)];
         if (d == kMain || d >= kDests)
             continue;
-        std::string name = destName(d);
-        t += " " + std::to_string(c + 1) + "=" + name + ((l.alsoMain >> c) & 1 ? "+" : "");
+        t += ' ';
+        t += std::to_string(c + 1);
+        t += '=';
+        t += destName(d);
+        if ((l.alsoMain >> c) & 1)
+            t += '+';
     }
     return t;
 }

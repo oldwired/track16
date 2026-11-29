@@ -54,7 +54,8 @@ bool Midi::schedule(std::uint64_t dueNs, const std::uint8_t* bytes, int size) no
 void Midi::write(const std::uint8_t* bytes, int size)
 {
     // A failed write = the port is gone (unplugged): drop it, the next refresh() reopens it when it is back.
-    std::erase_if(outputs_, [&](Output& o) { return ! o.port->write(bytes, size); });
+    if (std::erase_if(outputs_, [&](Output& o) { return ! o.port->write(bytes, size); }) > 0)
+        outputCount_.store(static_cast<int>(outputs_.size()), std::memory_order_relaxed);
     sent_.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -105,7 +106,9 @@ void Midi::stop()
         if (in->thread.joinable())
             in->thread.join();
     inputs_.clear();
+    std::lock_guard<std::mutex> lock(outMutex_);
     outputs_.clear();
+    outputCount_.store(0, std::memory_order_relaxed);
 }
 
 std::uint8_t Midi::indexOf(const std::string& name, bool input, bool output)
@@ -122,7 +125,8 @@ std::uint8_t Midi::indexOf(const std::string& name, bool input, bool output)
 }
 
 int Midi::inputCount() const noexcept { return static_cast<int>(inputs_.size()); }
-int Midi::outputCount() const noexcept { return static_cast<int>(outputs_.size()); } // UI thread: a snapshot
+// UI thread: a snapshot (the sender thread drops outputs that fail, so outputs_ itself is not safe to read here)
+int Midi::outputCount() const noexcept { return outputCount_.load(std::memory_order_relaxed); }
 
 void Midi::refresh(std::string* log)
 {
@@ -180,6 +184,7 @@ void Midi::refresh(std::string* log)
                     indexOf(info.name, false, true);
                     std::lock_guard<std::mutex> lock(outMutex_);
                     outputs_.push_back({key, std::move(port)});
+                    outputCount_.store(static_cast<int>(outputs_.size()), std::memory_order_relaxed);
                     say("MIDI out opened: " + key + " (" + info.id + ")");
                 }
                 else
@@ -189,8 +194,9 @@ void Midi::refresh(std::string* log)
     }
 }
 
-// Reader thread: a running-status parser for channel messages; system exclusive is skipped, real-time bytes
-// (clock, active sensing) are ignored.
+// Reader thread: a running-status parser for channel messages and song position; system exclusive is skipped. Of the
+// real-time bytes (which may come between any two bytes of a message), clock, start, continue and stop go to the
+// player with their arrival time (start, continue and stop also to the UI); active sensing and the rest are ignored.
 void Midi::read(Input& in)
 {
     nameThisThread("midi-in");

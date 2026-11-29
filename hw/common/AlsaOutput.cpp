@@ -587,6 +587,7 @@ AudioStats AlsaOutput::stats() const noexcept
 {
     AudioStats s {periodsDone_.load(std::memory_order_relaxed), xruns_.load(std::memory_order_relaxed), rate_, period_,
                   realtime_.load(std::memory_order_relaxed), loopDrops_.load(std::memory_order_relaxed)};
+    s.bufferFrames = buffer_;
     if (loopIn_ != nullptr)
     {
         s.loopFrames = loopFrames_.load(std::memory_order_relaxed);
@@ -657,6 +658,7 @@ void AlsaOutput::run()
         processor_->process(now);
         convert();
         snd_pcm_uframes_t done = 0;
+        bool dropped = false;
         while (done < period_ && ! quit_.load(std::memory_order_relaxed))
         {
             auto* pcm = static_cast<snd_pcm_t*>(pcm_);
@@ -672,10 +674,19 @@ void AlsaOutput::run()
                 xruns_.fetch_add(1, std::memory_order_relaxed);
             if (snd_pcm_recover(pcm, static_cast<int>(n), 1) < 0 && ! reopen())
                 return; // stop() was called while the device was gone
+            dropped = true;
             break; // drop the rest of this period: the stream restarts with the next one
         }
-        writeAux(); // PHONES on the second PCM, non-blocking
-        writeLoop(); // the analog filter's send, non-blocking
+        // A period MAIN dropped is dropped on PHONES and the filter send too, so all three continue with the same next
+        // period. A linked PHONES PCM was stopped and prepared with MAIN (xrun and prepare act on the link group); a
+        // period written to it now would also reach its start threshold and start the group with MAIN still empty.
+        if (! dropped)
+        {
+            writeAux(); // PHONES on the second PCM, non-blocking
+            writeLoop(); // the analog filter's send, non-blocking
+        }
+        else if (loopOut_ != nullptr)
+            loopDrops_.fetch_add(1, std::memory_order_relaxed); // the send skipped a period: the app measures again
         periodsDone_.fetch_add(1, std::memory_order_relaxed);
     }
 }

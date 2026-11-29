@@ -25,6 +25,8 @@ LampBus::LampBus()
     renderEcho(0);
 }
 
+// The wake callback is called with the mutex held (it is one non-blocking write to the sender's pipe): once
+// setWake(nullptr) has returned, no call is still on its way, so PanelLink::stop() may close the pipe.
 void LampBus::setWake(void (*wake)(void*), void* arg) noexcept
 {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -34,21 +36,15 @@ void LampBus::setWake(void (*wake)(void*), void* arg) noexcept
 
 void LampBus::publish(const TxFrame& f)
 {
-    void (*wake)(void*) = nullptr;
-    void* arg = nullptr;
+    std::lock_guard<std::mutex> lock(mutex_);
+    external_.store(true, std::memory_order_release);
+    if (! (f == frame_))
     {
-        std::lock_guard<std::mutex> lock(mutex_);
-        external_.store(true, std::memory_order_release);
-        if (! (f == frame_))
-        {
-            frame_ = f;
-            changed_ = true;
-            wake = wake_;
-            arg = wakeArg_;
-        }
+        frame_ = f;
+        changed_ = true;
+        if (wake_ != nullptr)
+            wake_(wakeArg_);
     }
-    if (wake != nullptr)
-        wake(arg);
 }
 
 void LampBus::echo(const io::ControlEvent& e)
@@ -56,8 +52,6 @@ void LampBus::echo(const io::ControlEvent& e)
     if (external())
         return;
     using Kind = io::ControlEvent::Kind;
-    void (*wake)(void*) = nullptr;
-    void* arg = nullptr;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         const auto info = io::controlInfo(e.control);
@@ -74,11 +68,9 @@ void LampBus::echo(const io::ControlEvent& e)
         else
             return;
         echoDirty_ = true; // rendered once by the next take(), however many events a frame carries
-        wake = wake_;
-        arg = wakeArg_;
+        if (wake_ != nullptr)
+            wake_(wakeArg_);
     }
-    if (wake != nullptr)
-        wake(arg);
 }
 
 void LampBus::renderEcho(double nowMs)

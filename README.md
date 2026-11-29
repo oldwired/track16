@@ -34,6 +34,9 @@ Quit before pulling the stick: the menu and the app write their logs to it.
 
 BACK switches between them (HOME: the library).
 
+Orders count from 1, on the screen as on the STEP keys (a tracker's order 00 is order 1 here); rows count from 0, as
+in trackers.
+
 ## Controls
 
 An interactive map of the panel with every control: [oldwired.github.io/track16](https://oldwired.github.io/track16) (the page is `docs/index.html`).
@@ -43,8 +46,9 @@ An interactive map of the panel with every control: [oldwired.github.io/track16]
 | PLAY | Play / pause (MIDI Start/Continue/Stop follow) |
 | STOP | Stop and rewind. SHIFT + STOP also clears mutes, solos and the master filter |
 | SELECT turn / push | Library: choose / load (PLAY starts it). Player: the instrument for the PLAY pads / back to the library |
+| SHIFT + SELECT turn | Library: 10 entries at a time |
 | SCENE / PATTERN | Previous / next module, playing at once. With SHIFT: the PLAY pads' octave |
-| STEP 1–16 | Jump to order 1–16 of the current order page; the jump is quantized (BAR keys). SHIFT + STEP n: order page n. In the OUTS pad mode: the outputs (below) |
+| STEP 1–16 | Jump to order 1–16 of the current order page; the jump is quantized (BAR keys). The keys follow the playing order to its page. SHIFT + STEP n: order page n (with SHIFT held the lamps show the pages: green the shown one, blinking white the playing order's, blinking amber a queued jump's, dim the others; the screen shows the page next to ORDER). Lamps: white the playing order, amber blinking the queued jump, dim in the pattern's colour the other orders; unlit: a separator (+++), skipped in playback and by the key, or past the end. In the OUTS pad mode: the outputs (below) |
 | BAR 1 / 2 / 3 | Jumps at the pattern end / on the beat / on the next row |
 | BAR 4 | Pattern loop on/off |
 | SHIFT + BAR 1–4 | The pads' page: channels (or instruments) 1–16, 17–32, 33–48, 49–64. While SHIFT is held the BAR lamps show the pages (lit: shown, blinking: there) |
@@ -63,19 +67,24 @@ An interactive map of the panel with every control: [oldwired.github.io/track16]
 | Key | Mode | Pad | SHIFT + pad |
 |---|---|---|---|
 | TRACK | **FILTER** | Hold: that channel through the analog filter | Keep it there (latch) |
-| MUTE | **MUTE** | Mute on/off | Solo on/off |
+| MUTE | **MUTE** | Mute on/off: the channel leaves MAIN and plays on OUT 3-4 (`mute_to`, below) | Solo on/off (the other channels go to OUT 3-4 the same way) |
 | SLICE | **LOOP** | Hold: loop 1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64 rows (pads 1–12); on release the song continues where it would be, in time | Keep the loop running |
 | SCALE | **PLAY** | Play the selected instrument chromatically (pad 1 = C-5) | Select instrument |
 | SHIFT + SCALE | **KIT** | Pads 1–16 play instruments 1–16 at their standard pitch | — |
 | SHIFT + TRACK | **OUTS** | Hold (one or more) and press a STEP key: where those channels play (below) | +MAIN on/off |
 
-Pressing the active mode's key again shows the next 16 channels / instruments on the pads; SHIFT + BAR 1–4 picks a
-page directly. Modules with more than 64 channels play them all, but only 1–64 are on the pads.
+Pressing the active mode's key again shows the next 16 channels / instruments on the pads (LOOP has one page);
+SHIFT + BAR 1–4 picks a page directly. Modules with more than 64 channels play them all, but only 1–64 are on the
+pads.
 
 ### Single outputs (OUT 3–8)
 
 Each module channel plays on MAIN (the default), on one of the jacks OUT 3–8 in mono, or on a jack pair in stereo
-(3-4, 5-6, 7-8). **+MAIN** keeps a channel that goes to a jack on MAIN as well. In the **OUTS** pad mode
+(3-4, 5-6, 7-8). **+MAIN** keeps a channel that goes to a jack on MAIN as well. A **muted** channel (and every
+channel a solo leaves out) plays on OUT 3-4 instead of stopping, so it can be brought back on a mixer; it uses an
+instance of the pool like any destination. `mute_to=` picks another jack or pair, `mute_to=off` makes a mute silence
+the channel. A mute is a real mute when that output carries CLEAN, RETURN or CLICK, when the pool has no free instance,
+or for a channel that already plays only there. MIDI notes follow the mute either way. In the **OUTS** pad mode
 (SHIFT + TRACK, or tap FILTER on the screen while it is selected):
 
 | Do | Result |
@@ -84,7 +93,7 @@ Each module channel plays on MAIN (the default), on one of the jacks OUT 3–8 i
 | Hold pads, press STEP 3 … 8 | Those channels to that jack, mono |
 | Hold pads, press STEP 3 + 4 (5 + 6, 7 + 8) together | Those channels to the pair, stereo |
 | SHIFT + pad | +MAIN on/off |
-| STEP 3 … 8 alone | What the jack carries: CH (the channels sent to it) → CLEAN (the mix before the analog filter and DRIVE) → RETURN (the filter's return alone) → CLICK (a metronome, accent on the bar) |
+| STEP 3 … 8 alone | What the jack carries: CH (the channels sent to it) → CLEAN (the mix before the analog filter and DRIVE) → RETURN (the filter's return alone) → CLICK (a metronome, accent on the bar). Channels go only to a jack (or a pair of jacks) that carries CH; when a jack changes from CH to CLEAN, the channels on it (alone or in a pair) go back to MAIN |
 | SHIFT + STEP 1 … 10 | Output test: a 3 s 440 Hz tone on one output alone, in place of what it carries: STEP 1 / 2 MAIN L / R, 3 … 8 OUT 3 … 8, 9 / 10 PHONES L / R. The same key again stops it |
 
 The pads show where each channel goes: faint = MAIN, the jack group's colour (blue 3-4, green 5-6, amber 7-8) lit for
@@ -98,8 +107,11 @@ DRIVE and without MAIN VOLUME (direct outs), delayed like MAIN so both stay samp
 single out is not on MAIN, so its FILTER pad does nothing (with +MAIN its MAIN copy can be filtered). A mono jack gets
 ½ (L + R): the channel's level whatever its panning. PHONES follow MAIN.
 
-The layout is saved per module on the stick (`track16-data/track16/outs/<module>.txt`) and comes back when the module
-is loaded again; `outs=` in `track16.conf` sets the layout for modules without their own.
+The layout is saved per module on the stick (`track16-data/track16/outs/<module>.txt`, with the module's folder in
+the library in front, `/` written as `%2F`: `Remix%2Fsong.xm.txt`; a name of more than 247 bytes, too long for a file
+name, is cut to 230 and ends in `~` and a hash of the whole path, so it stays unique) and comes back when the module is loaded again;
+`outs=` in `track16.conf` sets the layout for modules without their own. A file of 0.3.0, named by the module's file
+name alone, is still read for a module in a folder until it has its own; a file without a layout line counts as none.
 
 How it works: the module plays as several libopenmpt instances in lockstep, one for MAIN, one for the filter loop and
 one per single-out destination in use, each mixing only its own channels. The pool has `out_stems` instances (default
@@ -120,8 +132,9 @@ firmware) on what goes into the filter, the main mix with ACTIVE or the send wit
 analog board driven hot. OVER lights when that signal peaks above 90 % of its DAC's full scale.
 
 The main DACs run at a fixed −6 dB, as on the stock firmware (`main_gain=0.5`): the engine has 6 dB of headroom above
-a full-scale module before its soft clip, room for DRIVE. MAIN OUT is therefore 6 dB quieter than a 0 dB DAC would
-be; `main_gain=1` brings that level back and gives the headroom up.
+a full-scale module, room for DRIVE. The output is untouched up to 3.5 dB above a full-scale module; only the last
+2.5 dB below the DAC's full scale are rounded by the soft clip. MAIN OUT is therefore 6 dB quieter than a 0 dB DAC
+would be; `main_gain=1` brings that level back and gives the headroom up.
 
 Track16 measures the filter loop's latency at start (ANALOG FILTER ACTIVE lights up for a moment; nothing plays until
 it is done) and delays the unfiltered channels by it, so both paths stay aligned. The result is shown and logged
@@ -161,9 +174,10 @@ Loops, the pattern loop and jumps take effect at a row boundary, so the song nev
   at 4; the BPM on the screen is the one to set on the master. While a clock comes in, the **TEMPO knob** changes it:
   ×¼, ×½, ×¾, ×1, ×1.5, ×2, ×3 (1, 2, 3, 4, 6, 8, 12 rows per beat), shown as **EXT ×2** on the knob; SHIFT + TEMPO
   goes back to the automatic choice. It takes effect on the next row, on the same beats. The choice is saved per
-  module (`track16-data/track16/rows_per_beat.txt`). `rows_per_beat=<n>` in track16.conf replaces the automatic
-  choice with a fixed one. The module's tempo can only be stretched up to 4× (or squeezed to ¼), so a slow module may
-  not reach the highest ratios.
+  module (`track16-data/track16/rows_per_beat.txt`, by the module's path in the library; lines of 0.3.0, by file
+  name alone, are still read). `rows_per_beat=<n>` in track16.conf replaces the automatic choice with a fixed one.
+  The module's tempo can only be stretched up to 4× (or squeezed to ¼), so a slow module may not reach the highest
+  ratios.
 - **Notes** (`midi_in_notes`): by default MIDI channel *n* plays in the voice of module channel *n*: the instrument
   that channel played last (the selected one until it has played), at the note's pitch, where that channel plays
   (MAIN, through the filter, or its single out). `selected` plays the instrument selected for the PLAY pads on every
@@ -218,6 +232,8 @@ main_gain=0.5        the main DAC's level (−6 dB as the stock firmware: headro
 out_stems=4          instances for the single outs (0 … 6): how many destinations can be in use at once
 outs=                the single outs' layout for modules without their own, e.g. src=ch,ch,ch,ch,clean,click 1=3-4 2=5+
 audio_map=           the codec's channels per jack if a test tone comes out of the wrong jack, e.g. out34:8/10,out56:4/6
+mute_to=3-4          where muted channels play instead of MAIN: 3-4, 5-6, 7-8 or one jack 3 … 8; off: a mute silences
+mlock=1              keep the program in memory (no reads from the stick while playing); 2: also all later memory, 0: off
 stat=10              seconds between STAT lines in bootmenu.log
 ```
 
@@ -267,9 +283,10 @@ remote `template` (`git pull template main` merges its fixes). Its documentation
 
 ## Licence
 
-GPL-3.0 (see `LICENSE`). JUCE is used under its free licence, AGPLv3. libopenmpt is BSD-3-Clause. The fonts Inter
-and JetBrains Mono are under the SIL Open Font License 1.1 (`resources/fonts/`). Distributed
-binaries come with their complete source.
+GPL-3.0 (see `LICENSE`). JUCE is used under its free licence, AGPLv3. libopenmpt is BSD-3-Clause. FreeType, linked
+statically through JUCE, is used under the FreeType License (portions of this software are copyright © The FreeType
+Project, www.freetype.org; all rights reserved). The fonts Inter and JetBrains Mono are under the SIL Open Font
+License 1.1 (`resources/fonts/`). Distributed binaries come with their complete source.
 
 An independent community project, not affiliated with or endorsed by Pioneer DJ or AlphaTheta. TORAIZ and SP-16 are
 their trademarks and appear here only to name the hardware this runs on. No firmware is included. Running unofficial

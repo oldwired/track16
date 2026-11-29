@@ -36,6 +36,10 @@ Marked "Track16" in the source; reapply them after an update.
   pitch bend and vibrato on live notes (`set_note_finetune` reaches only ±1 semitone on sample-based modules).
 - `track16_position::get_row_seconds`: the row length from the current speed and tempo (`CSoundFile::GetRowDuration`)
   without the tempo factor, for following an external MIDI clock.
+- `track16_position::get_rows_started` and `get_row_ticks`, `CSoundFile::m_track16RowsStarted` (`soundlib/Sndfile.h`,
+  counted in `soundlib/Sndmix.cpp` `ProcessRow`): a counter of rows started (a pattern-delay row counts once), so the
+  player sees a row that follows itself (a one-row stutter loop); and the current row's ticks with its pattern and
+  fine delays (`PlayState::TicksOnRow`), for spacing the MIDI clock over the row actually playing.
 - `soundlib/Tables.cpp` (`CResampler::InitializeTablesFromScratch`): the windowed-FIR table is rebuilt only when its
   cutoff or window type changes, not on every interpolation-mode change (the INTERP knob stalled the audio thread
   for about 130 ms on the unit).

@@ -36,9 +36,10 @@ struct DecoderConfig
     io::PadCalibration pads {};
     io::PadResponse response {};
     TouchCalibration touch {};
-    // A pot reports a change of ≥ 4 LSB (a unit's pots toggle by exactly 2 LSB at rest: 181↔183, 0↔2, which
-    // flooded the queue with ~1000 events per pot), and readings within analogEndZone of a stop read as the stop
-    // (reported once). analogEndZone must stay ≤ analogDeadband − 2.
+    // A pot reports a change of ≥ analogDeadband LSB (a unit's pots toggle by exactly 2 LSB at rest: 181↔183, 0↔2,
+    // which flooded the queue with ~1000 events per pot), and readings within analogEndZone of a stop read as the stop.
+    // Reaching a stop is always reported (once); leaving it takes analogDeadband beyond the end zone's edge (raw ≥ 6
+    // with these values), so a pot resting across that edge (2↔4) stays at the stop instead of toggling 0↔4.
     int analogDeadband = 4;
     int analogEndZone = 2;
     int touchStableFrames = 3; // frames in the contact rectangle before a touch is down (stock firmware: 4 samples)

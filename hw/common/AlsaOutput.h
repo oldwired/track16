@@ -15,6 +15,7 @@
 //
 // Xrun recovery: an underrun (-EPIPE) or suspend (-ESTRPIPE) is counted in stats().xruns and recovered with
 // snd_pcm_recover; the rest of that period is dropped and the stream restarts at the start threshold (one period).
+// PHONES and the filter send skip that period too, so all three continue with the same next period.
 // When recovery fails (device gone, -ENODEV/-EIO) the PCM is closed and reopened with the same format and period
 // every 100 ms until it works or stop() is called — the app keeps its buffers (same period size), so nothing is
 // reallocated. stats().realtime says whether SCHED_FIFO was granted.

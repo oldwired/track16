@@ -79,13 +79,20 @@ struct Rig
             run(0.02);
         }
     }
+    // Pads come from the virtual source: no reader thread pushed them to the player, so the screen does (as for touch
+    // and MIDI pads); the panel's source would make it assume a reader already had.
+    static std::uint8_t source(C control) { return io::isPad(control) ? io::kSourceVirtual : io::kSourcePanel; }
     void press(C control, int value = 0)
     {
-        screen.handle({K::Press, control, static_cast<std::int16_t>(value), 0, audioMs}, audioMs);
-        screen.handle({K::Release, control, 0, 0, audioMs}, audioMs);
+        screen.handle({K::Press, control, static_cast<std::int16_t>(io::isPad(control) && value == 0 ? 100 : value), source(control), audioMs}, audioMs);
+        screen.handle({K::Release, control, 0, source(control), audioMs}, audioMs);
     }
-    void hold(C control, bool down) { screen.handle({down ? K::Press : K::Release, control, 0, 0, audioMs}, audioMs); }
-    void turn(C control, int detents) { screen.handle({K::Turn, control, static_cast<std::int16_t>(detents), 0, audioMs}, audioMs); }
+    void hold(C control, bool down)
+    {
+        screen.handle({down ? K::Press : K::Release, control, static_cast<std::int16_t>(down && io::isPad(control) ? 100 : 0), source(control), audioMs},
+                      audioMs);
+    }
+    void turn(C control, int detents) { screen.handle({K::Turn, control, static_cast<std::int16_t>(detents), io::kSourcePanel, audioMs}, audioMs); }
 };
 
 // What GlDisplay draws, in software: premultiplied colour, blended "one, one minus source alpha".
@@ -249,7 +256,7 @@ int main(int argc, char** argv)
             rig.press(C::Play);
             rig.run(12.0);
             render(rig, atlas, outDir + "/player-" + name + ".png");
-            // MUTE pads: pad 2 muted, pad 3 solo (SHIFT), the filter on pad 1 held.
+            // MUTE pads: pad 2 muted, pad 3 solo (SHIFT).
             rig.press(C::PadModeMute);
             rig.press(io::pad(2));
             rig.hold(C::Shift, true);

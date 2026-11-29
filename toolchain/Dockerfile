@@ -6,14 +6,25 @@
 # Link your app dynamically (the emulator's hardware shim is an LD_PRELOAD library) with
 # -static-libstdc++ -static-libgcc (the firmware's own libstdc++ is GCC 4.6's).
 
-ARG DEBIAN=debian:bookworm-slim
+# Pinned by digest (the multi-arch index of debian:bookworm-slim, 2026-11-27): everything below is compiled by, or
+# linked into the app from, what this image and its apt sources hold. To update: docker buildx imagetools inspect
+# debian:bookworm-slim, then rebuild and check a unit build. (Its apt packages are signature-checked by apt but not
+# version-pinned.)
+ARG DEBIAN=debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 
 FROM ${DEBIAN} AS sysroot
-RUN apt-get update && apt-get install -y --no-install-recommends debootstrap ca-certificates && rm -rf /var/lib/apt/lists/*
-# Wheezy is archived; its Release signatures have expired, hence --no-check-gpg. --foreign only unpacks, never runs ARM code.
-RUN debootstrap --arch=armel --foreign --variant=minbase --no-check-gpg \
+RUN apt-get update && apt-get install -y --no-install-recommends debootstrap ca-certificates gpgv debian-archive-keyring \
+ && rm -rf /var/lib/apt/lists/*
+# Wheezy is archived and its signing keys have expired, but the signatures still verify against the retired keys that
+# debian-archive-keyring keeps (debian-archive-removed-keys.gpg; debootstrap accepts a valid signature by an expired
+# key). The chain: Release (signature, and the SHA-256 pinned below, checked on the copy debootstrap used) → the
+# Packages index (SHA-256 in Release) → every .deb (SHA-256 in Packages), both checked by debootstrap itself. HTTPS
+# only for transport privacy. --foreign only unpacks, never runs ARM code.
+ARG WHEEZY_RELEASE_SHA256=bf3b1df44c6b8a752c270c22b0057af6fcb301b814f9c594e249f86ccaec6a63
+RUN debootstrap --arch=armel --foreign --variant=minbase --keyring=/usr/share/keyrings/debian-archive-removed-keys.gpg \
       --include=libc6-dev,linux-libc-dev,libasound2-dev,libx11-dev,libxext-dev,libxrandr-dev,libxrender-dev,libxinerama-dev,libxcursor-dev,libfreetype6-dev,libfontconfig1-dev,zlib1g-dev \
-      wheezy /sysroot http://archive.debian.org/debian \
+      wheezy /sysroot https://archive.debian.org/debian \
+ && echo "$WHEEZY_RELEASE_SHA256  /sysroot/var/lib/apt/lists/archive.debian.org_debian_dists_wheezy_Release" | sha256sum -c - \
  && for deb in /sysroot/var/cache/apt/archives/*.deb; do dpkg-deb -x "$deb" /sysroot; done \
  && rm -rf /sysroot/var/cache/apt/archives/*.deb /sysroot/debootstrap
 # Absolute symlinks (e.g. libm.so -> /lib/arm-linux-gnueabi/libm.so.6) must point inside the sysroot.
@@ -24,11 +35,16 @@ RUN cd /sysroot && find . -type l | while read -r link; do \
 FROM ${DEBIAN} AS gcc
 ARG BINUTILS=2.40
 ARG GCC=11.4.0
+# SHA-256 of the release tarballs, checked against the maintainers' .sig files when pinned (binutils: Nick Clifton,
+# gcc: Jakub Jelinek, both in ftp.gnu.org's gnu-keyring.gpg). A version change needs new values.
+ARG BINUTILS_SHA256=0f8a4c272d7f17f369ded10a4aca28b8e304828e95526da482b0ccc4dfc9d8e1
+ARG GCC_SHA256=3f2db222b007e8a4a23cd5ba56726ef08e8b1f1eb2055ee72c1402cea73a8dd9
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential wget ca-certificates xz-utils bison flex \
       texinfo libgmp-dev libmpfr-dev libmpc-dev file && rm -rf /var/lib/apt/lists/*
 COPY --from=sysroot /sysroot /opt/sp16/sysroot
 WORKDIR /src
 RUN wget -q https://ftp.gnu.org/gnu/binutils/binutils-${BINUTILS}.tar.xz https://ftp.gnu.org/gnu/gcc/gcc-${GCC}/gcc-${GCC}.tar.xz \
+ && printf '%s  %s\n' "$BINUTILS_SHA256" binutils-${BINUTILS}.tar.xz "$GCC_SHA256" gcc-${GCC}.tar.xz | sha256sum -c - \
  && tar xf binutils-${BINUTILS}.tar.xz && tar xf gcc-${GCC}.tar.xz && rm *.tar.xz
 ENV TARGET=arm-linux-gnueabi PREFIX=/opt/sp16/toolchain SYSROOT=/opt/sp16/sysroot
 RUN mkdir build-binutils && cd build-binutils \
@@ -62,9 +78,12 @@ RUN chmod +x /usr/local/bin/sp16-check-glibc /usr/local/bin/sp16-pkg-config
 # Build a current FreeType statically into the sysroot, replacing the old headers, .pc and dev symlink. The old
 # libfreetype.so.6 stays: libfontconfig links against it, and it is what the device ships at run time.
 ARG FREETYPE=2.13.3
+# Checked against Werner Lemberg's .sig (key E30674707856409FF1948010BE6C3AAC63AD8E3F) and SourceForge's listed SHA-256.
+ARG FREETYPE_SHA256=0550350666d427c74daeb85d5ac7bb353acba5f76956395995311a9c6f063289
 RUN apt-get update && apt-get install -y --no-install-recommends wget xz-utils && rm -rf /var/lib/apt/lists/* \
  && export PATH=/opt/sp16/toolchain/bin:$PATH \
  && cd /tmp && wget -q https://download.savannah.gnu.org/releases/freetype/freetype-${FREETYPE}.tar.xz \
+ && echo "$FREETYPE_SHA256  freetype-${FREETYPE}.tar.xz" | sha256sum -c - \
  && tar xf freetype-${FREETYPE}.tar.xz && cd freetype-${FREETYPE} \
  && ./configure --build="$(./builds/unix/config.guess)" --host=arm-linux-gnueabi \
       --prefix=/usr --libdir=/usr/lib/arm-linux-gnueabi \

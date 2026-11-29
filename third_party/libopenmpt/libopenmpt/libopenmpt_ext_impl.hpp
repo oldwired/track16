@@ -132,6 +132,10 @@ public:
 
 	double get_row_seconds() const override;
 
+	std::uint64_t get_rows_started() const override;
+
+	std::int32_t get_row_ticks() const override;
+
 private:
 
 	bool valid_position( std::int32_t order, std::int32_t row ) const;

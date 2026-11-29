@@ -13,6 +13,7 @@
 #include <alsa/asoundlib.h>
 #include <poll.h>
 
+#include <cerrno>
 #include <cstdio>
 #include <memory>
 #include <string>
@@ -59,10 +60,21 @@ class AlsaOutput final : public io::midi::MidiOutput
 public:
     explicit AlsaOutput(snd_rawmidi_t* h) : h_(h) {}
     ~AlsaOutput() override { snd_rawmidi_close(h_); }
+    // Non-blocking: the app writes every port under one lock (app/Midi.cpp), so a port that stops draining (the USB
+    // gadget enumerated but nobody reading) must not stall the others. A full buffer drops this message and keeps the
+    // port (false would mean "gone": the port would be dropped and reopened every second, still full). The message is
+    // written only if all of it fits, never a part: a cut message would throw the receiver's parser off. The free
+    // space can only grow between the check and the write (the app serialises the writes to a port).
     bool write(const std::uint8_t* bytes, int size) override
     {
+        snd_rawmidi_status_t* status = nullptr;
+        snd_rawmidi_status_alloca(&status);
+        if (snd_rawmidi_status(h_, status) < 0)
+            return false; // gone
+        if (snd_rawmidi_status_get_avail(status) < static_cast<size_t>(size))
+            return true; // full: dropped
         const ssize_t r = snd_rawmidi_write(h_, bytes, static_cast<size_t>(size));
-        return r == size;
+        return r == size || r == -EAGAIN;
     }
 
 private:
@@ -163,14 +175,13 @@ public:
     {
         snd_rawmidi_t* h = nullptr;
         // Opened non-blocking: a blocking open waits for as long as another process holds the port (the app would
-        // hang at start-up). Then blocking writes: a message fits the buffer.
+        // hang at start-up). Writes stay non-blocking too (AlsaOutput::write).
         const int r = snd_rawmidi_open(nullptr, &h, p.id.c_str(), SND_RAWMIDI_NONBLOCK);
         if (r < 0)
         {
             error = snd_strerror(r);
             return nullptr;
         }
-        snd_rawmidi_nonblock(h, 0);
         return std::make_unique<AlsaOutput>(h);
     }
 };

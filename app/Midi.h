@@ -90,6 +90,7 @@ private:
     MpscQueue<MidiMessageIn, 1024> toUi_; // reader threads → UI
     std::atomic<bool> quit_ {false};
     std::mutex outMutex_; // outputs_: UI (refresh, send) and the sender thread
+    std::atomic<int> outputCount_ {0}; // outputs_.size(), set with outMutex_ held: outputCount() reads it without the lock
     MpscQueue<Timed, 2048> timed_;
     std::thread senderThread_;
     std::atomic<std::uint64_t> sent_ {0};

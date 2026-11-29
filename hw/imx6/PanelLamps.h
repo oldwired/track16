@@ -37,7 +37,8 @@ public:
     // Sender (panel reader thread): the frame to send now, if one is due at `nowMs`. `waitMs` = when to ask again.
     bool take(double nowMs, TxFrame& out, double& waitMs);
     bool external() const noexcept { return external_.load(std::memory_order_acquire); }
-    // Called after publish()/echo() so the sender wakes up (set by the sender: write to its wake pipe).
+    // Called by publish()/echo(), under the bus lock, so the sender wakes up (set by the sender: a non-blocking write
+    // to its wake pipe; setWake(nullptr) waits for a call in progress).
     void setWake(void (*wake)(void*), void* arg) noexcept;
 
 private:
